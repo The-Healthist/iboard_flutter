@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:iboard_app/pages/fullscreen_ads_page.dart';
 import 'package:iboard_app/pages/mainscreen_page.dart';
 import 'package:iboard_app/providers/announcement_provider.dart';
+import 'package:iboard_app/providers/ad_full_carousel_provider.dart';
 import 'package:iboard_app/providers/state_provider.dart'; // Added import for CarouselStateProvider
 import 'package:iboard_app/providers/announcement_carousel_provider.dart'; // Added import for AnnouncementCarouselProvider
 import 'package:logger/logger.dart';
@@ -41,6 +42,15 @@ class MainPageState extends State<MainPage> {
     final carouselProvider = context.read<CarouselStateProvider>();
 
     // 設置全屏廣告回調
+    context.read<FullscreenAdProvider>().onNoPlayableAd = () {
+      if (!mounted) return;
+      Future<void>.delayed(const Duration(milliseconds: 600), () async {
+        if (mounted &&
+            carouselProvider.currentAppState == AppState.fullscreenAd) {
+          await carouselProvider.enterDefaultState();
+        }
+      });
+    };
     carouselProvider.setFullscreenAdCallback(() {
       showAdsDialog();
     });
@@ -96,6 +106,7 @@ class MainPageState extends State<MainPage> {
             ));
       },
     ).then((_) {
+      if (!mounted) return;
       // Dialog closed - 重置狀態並觸發狀態轉換到手動操作狀態
       setState(() {
         _isAdsDialogOpen = false;
@@ -159,7 +170,6 @@ class MainPageState extends State<MainPage> {
         child: Listener(
           onPointerDown: (PointerDownEvent event) {
             context.read<CarouselStateProvider>().onUserInteraction();
-            debugPrint('[main_page]  檢測到用戶交互');
           },
           child: const AnnouncementPage(),
         ),

@@ -58,6 +58,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
 
   // 21, 無操作計時器相關
   Timer? _idleTimer;
+  PaymentNotifier? _notifier;
   // 14, 暫時注釋掉開發中訊息變數
   // bool _showDevelopmentMessage = false; // 是否顯示開發中訊息
 
@@ -68,6 +69,8 @@ class _PaymentWidgetState extends State<PaymentWidget> {
     _startIdleTimer();
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _notifier = context.read<PaymentNotifier>();
       // 進入時清空殘留的購物車與支付方式
       if (widget.resetOnEnter) {
         try {
@@ -110,11 +113,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
     _idleTimer?.cancel();
     _idleTimer = null;
 
-    //1, 退出電子繳費時清空賬單與支付方式，避免下方UI殘留
-    try {
-      final notifier = context.read<PaymentNotifier>();
-      notifier.clearCart();
-    } catch (_) {}
+    _notifier?.detachView();
     _selectedPaymentMethod = null;
     _selectedBlock = null;
     _selectedFloor = null;
@@ -152,7 +151,9 @@ class _PaymentWidgetState extends State<PaymentWidget> {
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(hasBuildingName ? '未找到大廈編號，請重新登錄' : '未找到大廈信息，請先登錄'),
+          content: Text(
+            hasBuildingName ? '找不到大廈編號，請重新登入' : '找不到大廈資料，請先登入',
+          ),
           backgroundColor: Colors.orange,
         ),
       );
@@ -306,6 +307,18 @@ class _PaymentWidgetState extends State<PaymentWidget> {
 
                         const SizedBox(height: 16),
 
+                        if (paymentNotifier.hasPendingOrder &&
+                            paymentState.status != PaymentStatus.processing &&
+                            paymentState.status != PaymentStatus.success)
+                          OutlinedButton(
+                            onPressed: paymentNotifier.queryPendingOrder,
+                            child:
+                                Text('查詢訂單 ${paymentNotifier.pendingOrderNo}'),
+                          ),
+                        if (paymentState.errorMessage != null &&
+                            paymentState.status != PaymentStatus.processing)
+                          Text(paymentState.errorMessage!),
+
                         // 支付處理狀態
                         if (paymentState.status == PaymentStatus.processing)
                           _buildPaymentProcessingContainer(
@@ -438,7 +451,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
           ),
           const SizedBox(height: 16),
           Text(
-            '支付功能暫未開通',
+            '電子支付功能暫未開通',
             style: TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.bold,
@@ -455,7 +468,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
           ),
           const SizedBox(height: 8),
           Text(
-            '該大廈尚未開通微信/支付寶支付功能',
+            '該大廈尚未開通電子支付功能',
             style: TextStyle(
               fontSize: 12,
               color: Colors.orange.shade600,
@@ -1129,7 +1142,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      '該支付方式僅支持 AlipayHK（支付寶香港）',
+                      '該支付方式僅支援 AlipayHK（支付寶香港）',
                       style: TextStyle(
                         fontSize: 13,
                         color: Colors.orange.shade800,
@@ -1156,23 +1169,6 @@ class _PaymentWidgetState extends State<PaymentWidget> {
         setState(() {
           _selectedPaymentMethod = method;
         });
-
-        // 如果当前已经有二维码显示（处于支付处理状态），自动刷新二维码
-        if (paymentNotifier.state.status == PaymentStatus.processing &&
-            paymentNotifier.state.paymentResponse != null &&
-            paymentNotifier.state.selectedBills.isNotEmpty) {
-          // 立即清除旧的二维码并显示加载状态
-          paymentNotifier.clearPaymentResponse();
-
-          // 确保UI先更新显示加载状态，然后再创建新订单
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            Future.delayed(const Duration(milliseconds: 500), () {
-              if (mounted) {
-                _handleCheckout(paymentNotifier);
-              }
-            });
-          });
-        }
       },
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -1324,8 +1320,10 @@ class _PaymentWidgetState extends State<PaymentWidget> {
   /// 12, 構建結賬按鈕
   Widget _buildCheckoutButton(
       PaymentNotifier paymentNotifier, PaymentState paymentState) {
-    final canCheckout =
-        _selectedPaymentMethod != null && paymentState.selectedBills.isNotEmpty;
+    final canCheckout = _selectedPaymentMethod != null &&
+        paymentState.selectedBills.isNotEmpty &&
+        paymentState.status != PaymentStatus.processing &&
+        !paymentNotifier.hasPendingOrder;
 
     return SizedBox(
       width: double.infinity,
@@ -1616,7 +1614,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
                           ),
                           SizedBox(height: 8),
                           Text(
-                            '該大廈尚未開通微信/支付寶支付功能',
+                            '該大廈尚未開通電子支付功能',
                             style: TextStyle(
                               fontSize: 14,
                               color: Colors.grey,
@@ -1655,7 +1653,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            '該單位的待繳費账单',
+            '該單位的待繳費賬單',
             style: TextStyle(
               fontSize: 16,
               fontWeight: FontWeight.w600,
@@ -1672,7 +1670,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
                 ),
                 SizedBox(height: 12),
                 Text(
-                  '正在加载账单...',
+                  '正在載入賬單...',
                   style: TextStyle(
                     fontSize: 14,
                     color: Colors.grey,
@@ -1707,7 +1705,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            '該單位的待繳費账单',
+            '該單位的待繳費賬單',
             style: TextStyle(
               fontSize: 16,
               fontWeight: FontWeight.w600,
@@ -1725,7 +1723,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
                 ),
                 SizedBox(height: 12),
                 Text(
-                  '暫無待繳費账单',
+                  '暫無待繳費賬單',
                   style: TextStyle(
                     fontSize: 16,
                     color: Colors.grey,
@@ -1734,7 +1732,7 @@ class _PaymentWidgetState extends State<PaymentWidget> {
                 ),
                 SizedBox(height: 4),
                 Text(
-                  '該單位目前沒有待繳費的账单',
+                  '該單位目前沒有待繳費的賬單',
                   style: TextStyle(
                     fontSize: 14,
                     color: Colors.grey,

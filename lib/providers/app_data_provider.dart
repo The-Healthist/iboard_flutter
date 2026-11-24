@@ -145,7 +145,8 @@ class AppDataProvider extends ChangeNotifier {
   }
 
   ///4，应用启动时的完整初始化方法(优先登录，失败时使用缓存数据作为备用)
-  Future<void> initialize({String? deviceId}) async {
+  Future<void> initialize(
+      {String? deviceId, bool throwOnLoginFailure = false}) async {
     _isLoading = true;
     _error = null;
     notifyListeners();
@@ -161,11 +162,16 @@ class AppDataProvider extends ChangeNotifier {
 
       // 尝试登录（包含自动设备注册逻辑）
       try {
-        await initializeAndLogin();
+        await initializeAndLogin(throwOnFailure: throwOnLoginFailure);
       } catch (loginError) {
         _logger.w(' [应用初始化] 设备登录失败，尝试从缓存加载数据', error: loginError);
 
         // 登录失败，尝试从缓存加载数据
+        if (throwOnLoginFailure) {
+          _isLoading = false;
+          notifyListeners();
+          rethrow;
+        }
         await _loadFromCacheAsFallback();
 
         if (_settingsModel == null) {
@@ -175,6 +181,7 @@ class AppDataProvider extends ChangeNotifier {
     } catch (e) {
       _logger.e(' [应用初始化] 应用初始化过程中发生异常', error: e);
 
+      if (throwOnLoginFailure) rethrow;
       // 即使发生异常，也尝试从缓存加载数据作为最后的备选方案
       try {
         await _loadFromCacheAsFallback();
@@ -276,7 +283,7 @@ class AppDataProvider extends ChangeNotifier {
   }
 
   /// 8，从缓存加载登录设备数据的方法（保留原有方法以供其他地方使用）
-  Future<void> initializeFromCache() async {
+  Future<void> initializeFromCache({bool loadQrCodes = true}) async {
     _isLoading = true;
     _error = null; // 清除之前的错误状态
     notifyListeners();
@@ -304,7 +311,7 @@ class AppDataProvider extends ChangeNotifier {
             if (buildingIsmartId.isNotEmpty) {
               _arrearProvider?.setIsmartId(buildingIsmartId);
               // 初始化二维码
-              await initializeQrCodesInternal();
+              if (loadQrCodes) await initializeQrCodesInternal();
             }
           }
 
@@ -1309,8 +1316,14 @@ class AppDataProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    // 停止所有定时器
     stopPeriodicLogin();
     stopPeriodicHealthCheck();
+
+    // 清理Provider引用，避免内存泄漏
+    _carouselStateProvider = null;
+    _arrearProvider = null;
+
     super.dispose();
   }
 

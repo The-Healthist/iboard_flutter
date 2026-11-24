@@ -208,103 +208,103 @@ class SettingsPageState extends State<SettingsPage> {
                       child: Column(
                         children: [
                           const SizedBox(height: 40),
-                        // 設置項目占位符
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(24),
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(12),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.grey.withOpacity(0.1),
-                                spreadRadius: 1,
-                                blurRadius: 6,
-                                offset: const Offset(0, 2),
-                              ),
-                            ],
-                          ),
-                          child: Column(
-                            children: [
-                              Icon(
-                                Icons.tune,
-                                size: 80,
-                                color: Colors.blue.shade400,
-                              ),
-                              const SizedBox(height: 20),
-                              Text(
-                                '設置內容區域',
-                                style: TextStyle(
-                                  fontSize: 24,
-                                  fontWeight: FontWeight.w600,
-                                  color: Colors.grey.shade700,
+                          // 設置項目占位符
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(24),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(12),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.grey.withOpacity(0.1),
+                                  spreadRadius: 1,
+                                  blurRadius: 6,
+                                  offset: const Offset(0, 2),
                                 ),
-                              ),
-                              const SizedBox(height: 16),
-                              Text(
-                                '這裡將顯示各種設置選項',
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  color: Colors.grey.shade600,
+                              ],
+                            ),
+                            child: Column(
+                              children: [
+                                Icon(
+                                  Icons.tune,
+                                  size: 80,
+                                  color: Colors.blue.shade400,
                                 ),
-                                textAlign: TextAlign.center,
-                              ),
-                            ],
+                                const SizedBox(height: 20),
+                                Text(
+                                  '設置內容區域',
+                                  style: TextStyle(
+                                    fontSize: 24,
+                                    fontWeight: FontWeight.w600,
+                                    color: Colors.grey.shade700,
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+                                Text(
+                                  '這裡將顯示各種設置選項',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    color: Colors.grey.shade600,
+                                  ),
+                                  textAlign: TextAlign.center,
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 30),
-                        // 示例設置選項
-                        _buildSettingsItem(
-                          icon: Icons.schedule,
-                          title: '時間設定',
-                          subtitle: '查看設備資訊和系統時間參數設置',
-                          onTap: () =>
-                              _navigateToSubPage(const TimeSettingsPage()),
-                        ),
-                        const SizedBox(height: 16),
-                        _buildSettingsItem(
-                          icon: Icons.display_settings,
-                          title: '顯示設置',
-                          subtitle: '調整螢幕顯示參數',
-                          onTap: _navigateToCarouselSettings,
-                        ),
-                        const SizedBox(height: 16),
-                        _buildSettingsItem(
-                          icon: Icons.network_wifi,
-                          title: '網絡設置',
-                          subtitle: '配置網絡連接',
-                          onTap: () {},
-                        ),
-                        const SizedBox(height: 16),
-                        _buildSettingsItem(
-                          icon: Icons.print,
-                          title: '打印機設置',
-                          subtitle: '管理WiFi打印機設備',
-                          onTap: () =>
-                              _navigateToSubPage(const PrintDeviceListPage()),
-                        ),
-                        const SizedBox(height: 16),
-                        _buildSettingsItem(
-                          icon: Icons.videocam_outlined,
-                          title: '實時監控頁面',
-                          subtitle: '全屏查看實時視頻流',
-                          onTap: () => Navigator.pushNamed(
-                              context, '/live-monitor-webview'),
-                        ),
-                        const SizedBox(height: 16),
-                        _buildSettingsItem(
-                          icon: Icons.settings_remote,
-                          title: '設置監控畫面',
-                          subtitle: '配置監控畫面地址和參數',
-                          onTap: () =>
-                              _navigateToSubPage(const MonitorSettingsPage()),
-                        ),
-                        const SizedBox(height: 16),
-                        _buildVersionUpdateItem(),
-                        const SizedBox(height: 40), // 底部留白，方便滚动
-                      ],
+                          const SizedBox(height: 30),
+                          // 示例設置選項
+                          _buildSettingsItem(
+                            icon: Icons.schedule,
+                            title: '時間設定',
+                            subtitle: '查看設備資訊和系統時間參數設置',
+                            onTap: () =>
+                                _navigateToSubPage(const TimeSettingsPage()),
+                          ),
+                          const SizedBox(height: 16),
+                          _buildSettingsItem(
+                            icon: Icons.display_settings,
+                            title: '顯示設置',
+                            subtitle: '調整螢幕顯示參數',
+                            onTap: _navigateToCarouselSettings,
+                          ),
+                          const SizedBox(height: 16),
+                          _buildSettingsItem(
+                            icon: Icons.network_wifi,
+                            title: '網絡設置',
+                            subtitle: '配置網絡連接',
+                            onTap: () {},
+                          ),
+                          const SizedBox(height: 16),
+                          _buildSettingsItem(
+                            icon: Icons.print,
+                            title: '打印機設置',
+                            subtitle: '管理WiFi打印機設備',
+                            onTap: () =>
+                                _navigateToSubPage(const PrintDeviceListPage()),
+                          ),
+                          const SizedBox(height: 16),
+                          _buildSettingsItem(
+                            icon: Icons.videocam_outlined,
+                            title: '實時監控頁面',
+                            subtitle: '全屏查看實時視頻流',
+                            onTap: () => Navigator.pushNamed(
+                                context, '/live-monitor-webview'),
+                          ),
+                          const SizedBox(height: 16),
+                          _buildSettingsItem(
+                            icon: Icons.settings_remote,
+                            title: '設置監控畫面',
+                            subtitle: '配置監控畫面地址和參數',
+                            onTap: () =>
+                                _navigateToSubPage(const MonitorSettingsPage()),
+                          ),
+                          const SizedBox(height: 16),
+                          _buildVersionUpdateItem(),
+                          const SizedBox(height: 40), // 底部留白，方便滚动
+                        ],
+                      ),
                     ),
-                  ),
                   ),
                 ),
               ],
@@ -408,81 +408,28 @@ class SettingsPageState extends State<SettingsPage> {
                 fontWeight: FontWeight.w600,
               ),
             ),
-            subtitle: Text(
-              '檢查應用程序版本更新',
-              style: TextStyle(
-                fontSize: 14,
-                color: Colors.grey.shade600,
-              ),
-            ),
+            subtitle: Text(updateProvider.error ??
+                (updateProvider.isDownloading
+                    ? '正在下載：${updateProvider.downloadProgressText}'
+                    : updateProvider.hasLocalApk
+                        ? '已驗證安裝包，等待維護確認'
+                        : updateProvider.isCheckingUpdate
+                            ? '正在檢查版本'
+                            : updateProvider.hasUpdate
+                                ? '有可用更新'
+                                : '查看版本與更新狀態')),
             trailing: updateProvider.hasLocalApk
                 ? ElevatedButton(
                     onPressed: updateProvider.canInstall
-                        ? () async {
-                            await updateProvider.installApk();
-                          }
-                        : null, // 不满足条件时禁用按钮
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: updateProvider.canInstall
-                          ? Colors.blue.shade600
-                          : Colors.grey.shade400, // 禁用时使用灰色背景
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 16, vertical: 8),
-                      minimumSize: const Size(80, 32), // 稍微增加按钮宽度以容纳loading
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                    ),
-                    child: updateProvider.isInstalling
-                        ? const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  valueColor: AlwaysStoppedAnimation<Color>(
-                                      Colors.white),
-                                ),
-                              ),
-                              SizedBox(width: 6),
-                              Text(
-                                '安装中',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ],
-                          )
-                        : Text(
-                            updateProvider.canInstall ? '更新' : '請稍候',
-                            style: const TextStyle(
-                                fontSize: 12, fontWeight: FontWeight.w500),
-                          ),
-                  )
-                : Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: Colors.grey.shade50,
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: Colors.grey.shade200),
-                    ),
-                    child: Text(
-                      '已是最新版本',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                        color: Colors.grey.shade600,
-                      ),
-                    ),
-                  ),
-            onTap: updateProvider.hasLocalApk
-                ? null // 有更新时不允许整行点击，只能点击按钮
-                : () => _navigateToSubPage(const TimeSettingsPage()),
+                        ? updateProvider.installApk
+                        : null,
+                    child: Text(updateProvider.isInstalling ? '正在開啟…' : '確認安裝'))
+                : updateProvider.canDownload
+                    ? OutlinedButton(
+                        onPressed: updateProvider.downloadApk,
+                        child: const Text('下載／重試'))
+                    : null,
+            onTap: () => _navigateToSubPage(const TimeSettingsPage()),
           ),
         );
       },

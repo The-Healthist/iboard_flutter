@@ -179,7 +179,49 @@ class AnnouncementCarouselProvider extends ChangeNotifier {
   }
 
   ///1，更新轮播通告列表（由AnnouncementProvider调用）
+  List<AnnouncementModel>? _pendingWhileReading;
+  final _failedMedia = <String, DateTime>{};
+  final _noticePositions = <String, int>{};
+
+  bool _isFailedNotice(int index) {
+    if (index < 2 || index >= _carouselAnnouncements.length + 2) return false;
+    return _failedMedia[
+                _announcementSignature(_carouselAnnouncements[index - 2])]
+            ?.isAfter(DateTime.now()) ==
+        true;
+  }
+
+  void _skipFailedNotice(AnnouncementModel notice) {
+    if (_isMidCarouselPaused || _isInIndependentAnnouncementMode) return;
+    final key = _announcementSignature(notice);
+    if (_visibleCarouselIndexNotifier.value != _noticePositions[key]) return;
+    final now = DateTime.now();
+    _failedMedia.removeWhere((_, until) => !until.isAfter(now));
+    _failedMedia[key] = now.add(const Duration(minutes: 2));
+    _isPdfPaginationActive = false;
+    _forceGoToNextCarouselItem();
+  }
+
+  int _skipUnavailable(int index) {
+    if (!_isFailedNotice(index)) return index;
+    final count = _midCarouselController.widgetCount;
+    for (var step = 1; step < count - 1; step++) {
+      final next = 2 + (index - 2 + step) % (count - 2);
+      if (!_isFailedNotice(next) &&
+          (next < 2 + _carouselAnnouncements.length || _isArrearIndex(next)))
+        return next;
+    }
+    return 0;
+  }
+
+  bool _isArrearIndex(int index) =>
+      index == _findOtherTableIndex() || index == _findManagementTableIndex();
+
   void updateCarouselList(List<AnnouncementModel> newCarouselAnnouncements) {
+    if (_isInIndependentAnnouncementMode) {
+      _pendingWhileReading = List.of(newCarouselAnnouncements);
+      return;
+    }
     // 如果正在初始化，延迟处理更新请求
     if (_isInitializing) {
       Future.delayed(const Duration(milliseconds: 100), () {
@@ -254,12 +296,17 @@ class AnnouncementCarouselProvider extends ChangeNotifier {
     orderedKeys.add(independentAnnouncementKey);
     usedKeys.add(independentAnnouncementKey);
 
+    final oldPositions = Map.of(_noticePositions);
+    _noticePositions.clear();
     // 2.6 通告 widgets（从索引2开始，为独立通告预留索引1）
     for (int i = 0; i < _carouselAnnouncements.length; i++) {
       final announcement = _carouselAnnouncements[i];
       final key = 'announcement_${announcement.id}';
-
+      final signature = _announcementSignature(announcement);
+      final previousPosition = oldPositions[signature];
+      _noticePositions[signature] = i + 2;
       if (!_widgetCache.containsKey(key) ||
+          previousPosition != i + 2 ||
           _hasAnnouncementChanged(key, announcement)) {
         try {
           _announcementSignatures[key] = _announcementSignature(announcement);
@@ -277,6 +324,7 @@ class AnnouncementCarouselProvider extends ChangeNotifier {
               carouselIndex: i + 2,
               visibleCarouselIndexListenable: _visibleCarouselIndexNotifier,
               onHomeButtonPressed: _homeButtonCallback,
+              onMediaFailed: () => _skipFailedNotice(announcement),
               onPdfCompleted: () {
                 // PDF多頁播放完成回調
                 _onPdfPaginationComplete();
@@ -461,8 +509,12 @@ class AnnouncementCarouselProvider extends ChangeNotifier {
         // 跳转到校正后的索引
         _jumpToVisibleIndex(_currentNoticeIndex);
       } else {
-        // 当前索引有效，保持不变
-        // 不进行跳转，保持当前位置
+        final retained = _midCarouselController.currentIndex;
+        if (_currentNoticeIndex != retained) {
+          _currentNoticeIndex = retained;
+          _isPdfPaginationActive = false;
+          _currentNoticeStartTime = DateTime.now();
+        }
       }
     } else {}
 
@@ -568,6 +620,7 @@ class AnnouncementCarouselProvider extends ChangeNotifier {
       _midTimer?.cancel();
       _delayedNoticeTimer?.cancel();
       _ensureBasicContent();
+      _updateCarouselContent(carouselAnnouncements);
 
       if (!_isMidCarouselPaused) {
         final bool hasAnnouncements = carouselAnnouncements.isNotEmpty;
@@ -744,14 +797,18 @@ class AnnouncementCarouselProvider extends ChangeNotifier {
         }
 
         // 3.5.1 僅在內容索引範圍 [1..N] 之間循環（永不回到0）
-        if (contentCount <= 1) {
-          // 只有一個內容：交由表內自行處理
+        if (contentCount <= 1 && _currentNoticeIndex >= contentStart) {
           _scheduleNextCarousel(apiNoticeStayDuration);
           return;
         }
 
         //  修复：使用智能索引确定逻辑，正确处理通告到费用表格的切换
-        final nextIndex = _determineNextCarouselIndex();
+        final nextIndex = _skipUnavailable(_determineNextCarouselIndex());
+        if (nextIndex == 0 && _currentNoticeIndex == 0) {
+          _currentNoticeStartTime = DateTime.now();
+          _scheduleNextCarousel(apiNoticeStayDuration);
+          return;
+        }
         if (nextIndex != -1 && nextIndex != _currentNoticeIndex) {
           _currentNoticeIndex = nextIndex;
           _recordValidCarouselIndex(_currentNoticeIndex); // 记录有效索引
@@ -1226,6 +1283,9 @@ class AnnouncementCarouselProvider extends ChangeNotifier {
 
     // 标记退出独立通告模式
     _isInIndependentAnnouncementMode = false;
+    final pending = _pendingWhileReading;
+    _pendingWhileReading = null;
+    if (pending != null) _carouselAnnouncements = pending;
 
     //  关键修复：清除通告Widget缓存，强制重新创建以确保PDF能正确初始化
     _clearAnnouncementWidgetCache();
@@ -1490,7 +1550,7 @@ class AnnouncementCarouselProvider extends ChangeNotifier {
       //     '[AnnouncementCarousel] 轮播控制器状态: isAttached=${_midCarouselController.isAttached}, currentIndex=${_midCarouselController.currentIndex}');
 
       // 确定下一个目标索引 - 从通告跳转到费用表單或下一个通告
-      int targetIndex = _determineNextCarouselIndex();
+      final targetIndex = _skipUnavailable(_determineNextCarouselIndex());
 
       if (targetIndex == -1) {
         return;
@@ -1500,11 +1560,8 @@ class AnnouncementCarouselProvider extends ChangeNotifier {
 
       _jumpToVisibleIndex(_currentNoticeIndex);
 
-      Future.delayed(const Duration(milliseconds: 100), () {
-        // 重新调度轮播，使用标准时间
-        _currentNoticeStartTime = DateTime.now();
-        _scheduleNextCarousel(_noticeDuration.inSeconds);
-      });
+      _currentNoticeStartTime = DateTime.now();
+      _scheduleNextCarousel(_noticeDuration.inSeconds);
     } catch (e) {
       // debugPrint('[AnnouncementCarousel]  PDF完成后强制切换失败: $e');
     }
@@ -2030,7 +2087,6 @@ String _announcementSignature(AnnouncementModel announcement) {
     file.md5,
     file.url,
     file.fileSize,
-    file.localFilePath ?? '',
   ].join('\u001f');
 }
 

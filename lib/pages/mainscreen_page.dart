@@ -1,7 +1,6 @@
 import 'dart:async'; // Added import for Timer
 
 import 'package:flutter/material.dart';
-import 'package:iboard_app/models/ad_model.dart';
 import 'package:iboard_app/models/announcement_model.dart';
 import 'package:iboard_app/providers/advertisement_provider.dart';
 import 'package:iboard_app/providers/announcement_provider.dart';
@@ -31,19 +30,10 @@ class AnnouncementPageState extends State<AnnouncementPage> {
   late custom_carousel.CarouselController _bottomCarouselController;
 
   Timer? _bottomTimer;
-  Timer? _debugTimer; // 添加调试定时器
   Timer? _watchdogTimer; // 添加监控定时器
-  List<AnnouncementModel>?
-      _previousAnnouncementsForBuild; // Added state variable
-  List<AdModel>? _previousAdvertisementsForBuild; // Added for ad tracking
-
   // 轮播暂停状态管理 - 按区域分别控制
   bool _isBottomCarouselPaused = false;
   AppState? _previousAppState;
-  AppState? _lastLoggedAppState; // 添加用于追踪上次记录的应用状态
-  String? _previousAnnouncementSignature;
-  String? _previousAdvertisementSignature;
-
   // 设备ID点击计数相关
   int _deviceIdClickCount = 0; // 设备ID点击次数
   Timer? _clickResetTimer; // 点击重置定时器
@@ -117,26 +107,14 @@ class AnnouncementPageState extends State<AnnouncementPage> {
     announcementCarouselProvider.setArrearProvider(_arrearProvider);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final carouselStateProvider = context.read<CarouselStateProvider>();
-      carouselStateProvider.enterDefaultState();
+      if (!mounted) return;
 
       _setupProviderReferences();
       _initializeTopWidgets();
+      _initializeMidWidgets();
       _initializeBottomWidgets();
       _initializeNewsAnnouncements();
-      _startDebugTimer();
       _startCarouselWatchdog();
-
-      //  初始化时主动获取费用数据，确保轮播内容完整
-      _arrearProvider.initGetFeeData().then((_) {
-        // 费用数据加载完成后，重新初始化中部轮播以包含费用表格
-        _initializeMidWidgets();
-      }).catchError((error) {});
-
-      // Trigger data fetching
-      final advertisementProvider =
-          Provider.of<AdvertisementProvider>(context, listen: false);
-      advertisementProvider.fetchAdvertisements();
     });
   }
 
@@ -176,9 +154,6 @@ class AnnouncementPageState extends State<AnnouncementPage> {
     _bottomTimer?.cancel();
     _bottomTimer = null;
 
-    _debugTimer?.cancel();
-    _debugTimer = null;
-
     _watchdogTimer?.cancel();
     _watchdogTimer = null;
 
@@ -186,29 +161,6 @@ class AnnouncementPageState extends State<AnnouncementPage> {
     _clickResetTimer = null;
 
     super.dispose();
-  }
-
-  ///4，启动调试定时器 - 每秒输出轮播的实时状态
-  void _startDebugTimer() {
-    _debugTimer?.cancel();
-
-    // 启动通告轮播调试定时器（只启动一次）
-    final announcementCarouselProvider =
-        context.read<AnnouncementCarouselProvider>();
-    final carouselStateProvider = context.read<CarouselStateProvider>();
-    final apiNoticeStayDuration = carouselStateProvider.noticeStayDuration;
-    announcementCarouselProvider.startDebugTimer(apiNoticeStayDuration);
-
-    _debugTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (!mounted) return;
-
-      final currentAppState = carouselStateProvider.currentAppState;
-
-      // 只在应用状态变化时输出日志
-      if (_lastLoggedAppState != currentAppState) {
-        _lastLoggedAppState = currentAppState;
-      }
-    });
   }
 
   ///5， 进入全屏广告状态，暂停所有轮播
@@ -263,7 +215,6 @@ class AnnouncementPageState extends State<AnnouncementPage> {
 
     // 暂停其他定时器
     _bottomTimer?.cancel();
-    _debugTimer?.cancel();
     _watchdogTimer?.cancel();
 
     // 暂停其他轮播中的媒体内容
@@ -381,8 +332,6 @@ class AnnouncementPageState extends State<AnnouncementPage> {
     final delayBeforeNotice =
         carouselStateProvider.announcementCarouselToFullAdsCarouselDuration;
 
-    // 即使没有通告数据也要初始化轮播组件，确保主屏幕能正常显示
-    carouselStateProvider.enterDefaultState();
     // 初始化通告轮播
     announcementCarouselProvider.initializeMidWidgets(
       carouselAnnouncements: carouselAnnouncements,
@@ -413,17 +362,8 @@ class AnnouncementPageState extends State<AnnouncementPage> {
         Provider.of<AdvertisementProvider>(context, listen: false);
     final topAdProvider = context.read<TopAdCarouselProvider>();
 
-    // 優先使用輪播專用的緩存數據
-    List<AdModel> topAds = advertisementProvider.topCarouselAdvertisements;
-
-    // 如果輪播數據為空，則使用舊的廣告數據作為後備
-    if (topAds.isEmpty) {
-      topAds = advertisementProvider.topAdvertisements;
-    }
-
-    if (topAds.isNotEmpty) {
-      topAdProvider.initializeTopWidgets(topAds);
-    }
+    unawaited(topAdProvider
+        .initializeTopWidgets(advertisementProvider.topCarouselAdvertisements));
   }
 
   ///10，初始化底部轮播
@@ -479,60 +419,6 @@ class AnnouncementPageState extends State<AnnouncementPage> {
     _previousAppState = currentAppState;
   }
 
-  void _handleAnnouncementDataChange(_AnnouncementListenerData data) {
-    if (_previousAnnouncementSignature == data.signature) return;
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-
-      final currentCarouselAnnouncements = data.carouselAnnouncements;
-      final bool shouldUpdate = currentCarouselAnnouncements.isNotEmpty ||
-          _previousAnnouncementsForBuild == null ||
-          (_previousAnnouncementsForBuild != null &&
-              _previousAnnouncementsForBuild!.isNotEmpty &&
-              currentCarouselAnnouncements.isEmpty);
-
-      if (shouldUpdate) {
-        try {
-          _initializeMidWidgets();
-          _previousAnnouncementsForBuild =
-              List.from(currentCarouselAnnouncements);
-          _previousAnnouncementSignature = data.signature;
-        } catch (e) {
-          debugPrint('[MainScreenPage] 初始化中部轮播失败，保持现有状态: $e');
-        }
-      } else if (data.error != null) {
-        debugPrint('[MainScreenPage] 通告获取错误: ${data.error}');
-      }
-    });
-  }
-
-  void _handleAdvertisementDataChange(_AdvertisementListenerData data) {
-    if (_previousAdvertisementSignature == data.signature) return;
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-
-      final currentAdvertisements = data.topAdvertisements;
-      if (currentAdvertisements.isNotEmpty ||
-          _previousAdvertisementsForBuild == null) {
-        try {
-          _initializeTopWidgets();
-
-          final fullAdCarouselProvider = context.read<FullscreenAdProvider>();
-          fullAdCarouselProvider.updateFullscreenAds(data.fullAdvertisements);
-
-          _previousAdvertisementsForBuild = List.from(currentAdvertisements);
-          _previousAdvertisementSignature = data.signature;
-        } catch (e) {
-          debugPrint('[MainScreenPage] 初始化顶部轮播失败，保持现有状态: $e');
-        }
-      } else if (data.error != null) {
-        debugPrint('[MainScreenPage] 广告获取错误: ${data.error}');
-      }
-    });
-  }
-
   @override
 
   ///12，处理视频播放器的初始化和播放
@@ -541,8 +427,6 @@ class AnnouncementPageState extends State<AnnouncementPage> {
       body: SafeArea(
         child: Stack(
           children: [
-            const _AnnouncementDataListener(),
-            const _AdvertisementDataListener(),
             const _AppStateListener(),
             Column(
               children: [
@@ -560,7 +444,8 @@ class AnnouncementPageState extends State<AnnouncementPage> {
                             showIndicators: false,
                             allowManualSwipe: false,
                             onPageChanged: (index) {
-                              if (topAdProvider.topAds.length > 1) {
+                              if (index >= 0 &&
+                                  topAdProvider.topAds.length > 1) {
                                 topAdProvider.onPageChanged(index);
                               }
                               // setState(() {
@@ -687,121 +572,4 @@ class _AppStateListener extends StatelessWidget {
       },
     );
   }
-}
-
-class _AnnouncementDataListener extends StatelessWidget {
-  const _AnnouncementDataListener();
-
-  @override
-  Widget build(BuildContext context) {
-    return Selector<AnnouncementProvider, _AnnouncementListenerData>(
-      selector: (_, provider) => _AnnouncementListenerData(
-        carouselAnnouncements: provider.carouselAnnouncements,
-        error: provider.error,
-      ),
-      builder: (context, data, child) {
-        context
-            .findAncestorStateOfType<AnnouncementPageState>()
-            ?._handleAnnouncementDataChange(data);
-        return const SizedBox.shrink();
-      },
-    );
-  }
-}
-
-class _AdvertisementDataListener extends StatelessWidget {
-  const _AdvertisementDataListener();
-
-  @override
-  Widget build(BuildContext context) {
-    return Selector<AdvertisementProvider, _AdvertisementListenerData>(
-      selector: (_, provider) => _AdvertisementListenerData(
-        topAdvertisements: provider.topCarouselAdvertisements.isNotEmpty
-            ? provider.topCarouselAdvertisements
-            : provider.topAdvertisements,
-        fullAdvertisements: provider.fullCarouselAdvertisements.isNotEmpty
-            ? provider.fullCarouselAdvertisements
-            : provider.fullAdvertisements,
-        error: provider.error,
-      ),
-      builder: (context, data, child) {
-        context
-            .findAncestorStateOfType<AnnouncementPageState>()
-            ?._handleAdvertisementDataChange(data);
-        return const SizedBox.shrink();
-      },
-    );
-  }
-}
-
-@immutable
-class _AnnouncementListenerData {
-  final List<AnnouncementModel> carouselAnnouncements;
-  final String? error;
-  final String signature;
-
-  _AnnouncementListenerData({
-    required List<AnnouncementModel> carouselAnnouncements,
-    required this.error,
-  })  : carouselAnnouncements = List.unmodifiable(carouselAnnouncements),
-        signature = carouselAnnouncements.map(_announcementSignature).join('|');
-
-  @override
-  bool operator ==(Object other) {
-    return other is _AnnouncementListenerData &&
-        other.signature == signature &&
-        other.error == error;
-  }
-
-  @override
-  int get hashCode => Object.hash(signature, error);
-}
-
-@immutable
-class _AdvertisementListenerData {
-  final List<AdModel> topAdvertisements;
-  final List<AdModel> fullAdvertisements;
-  final String? error;
-  final String signature;
-
-  _AdvertisementListenerData({
-    required List<AdModel> topAdvertisements,
-    required List<AdModel> fullAdvertisements,
-    required this.error,
-  })  : topAdvertisements = List.unmodifiable(topAdvertisements),
-        fullAdvertisements = List.unmodifiable(fullAdvertisements),
-        signature = [
-          topAdvertisements.map(_adSignature).join('|'),
-          fullAdvertisements.map(_adSignature).join('|'),
-        ].join('::');
-
-  @override
-  bool operator ==(Object other) {
-    return other is _AdvertisementListenerData &&
-        other.signature == signature &&
-        other.error == error;
-  }
-
-  @override
-  int get hashCode => Object.hash(signature, error);
-}
-
-String _announcementSignature(AnnouncementModel announcement) {
-  return [
-    announcement.id,
-    announcement.title,
-    announcement.description,
-    announcement.file.url,
-    announcement.file.localFilePath,
-  ].join(':');
-}
-
-String _adSignature(AdModel ad) {
-  return [
-    ad.id,
-    ad.title,
-    ad.file.url,
-    ad.file.localFilePath,
-    ad.duration,
-  ].join(':');
 }

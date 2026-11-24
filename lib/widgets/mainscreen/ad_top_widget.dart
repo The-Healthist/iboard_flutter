@@ -1,3 +1,4 @@
+import 'package:iboard_app/widgets/carousel/media_playback_watchdog.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:iboard_app/models/ad_model.dart'; // Assuming AdModel exists
@@ -12,11 +13,13 @@ import 'package:provider/provider.dart';
 class TopAdWidget extends StatefulWidget {
   final AdModel ad;
   final FileManager fileManager;
+  final VoidCallback? onMediaFailed;
 
   const TopAdWidget({
     super.key,
     required this.ad,
     required this.fileManager,
+    this.onMediaFailed,
   });
 
   @override
@@ -24,15 +27,24 @@ class TopAdWidget extends StatefulWidget {
 }
 
 class TopAdWidgetState extends State<TopAdWidget> with WidgetsBindingObserver {
+  final _watchdog = MediaPlaybackWatchdog();
+  bool _failed = false;
   VideoPlayerController? _videoController;
+
+  void _reportFailure() {
+    if (!mounted || _failed) return;
+    _failed = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.onMediaFailed?.call();
+    });
+  }
+
   bool _isLoading = true;
   String? _localFilePath;
   String? _currentVideoPath;
   String? _error;
   bool isManuallyPaused = false;
   bool _isDownloading = false;
-  int _retryCount = 0;
-  static const int _maxRetries = 3;
   TopAdCarouselProvider? _topAdCarouselProvider;
   bool _isDisposed = false;
   bool _isReleasingVideo = false;
@@ -55,13 +67,9 @@ class TopAdWidgetState extends State<TopAdWidget> with WidgetsBindingObserver {
   }
 
   //1，加载广告文件
-  Future<void> _loadFile([bool isRetry = false]) async {
+  Future<void> _loadFile() async {
     if (!mounted || _isDisposed) return;
     final int generation = ++_loadGeneration;
-
-    if (!isRetry) {
-      _retryCount = 0;
-    }
 
     _setStateIfActive(generation, () {
       _isLoading = true;
@@ -77,8 +85,9 @@ class TopAdWidgetState extends State<TopAdWidget> with WidgetsBindingObserver {
         _isDownloading = true;
       });
 
-      final File? downloadedFile =
-          await widget.fileManager.getFile(widget.ad.file);
+      final File? downloadedFile = await widget.fileManager
+          .getFile(widget.ad.file)
+          .timeout(const Duration(seconds: 12), onTimeout: () => null);
 
       if (!_isActiveGeneration(generation)) return;
 
@@ -89,15 +98,8 @@ class TopAdWidgetState extends State<TopAdWidget> with WidgetsBindingObserver {
       if (downloadedFile != null) {
         _localFilePath = downloadedFile.path;
       } else {
-        if (_retryCount >= _maxRetries) {
-          _error = 'Failed to load ad file after $_maxRetries attempts.';
-        } else {
-          _retryCount++;
-          await Future.delayed(Duration(seconds: 2 * _retryCount));
-          if (_isActiveGeneration(generation)) {
-            return _loadFile(true);
-          }
-        }
+        _error = '無法載入廣告';
+        _reportFailure();
       }
     }
 
@@ -203,8 +205,21 @@ class TopAdWidgetState extends State<TopAdWidget> with WidgetsBindingObserver {
         _setStateIfActive(generation, () {
           _isLoading = false;
         });
+        _watchdog.watch(
+            _videoController!,
+            () =>
+                mounted &&
+                !isManuallyPaused &&
+                !topAdCarouselProvider.isTopCarouselPaused &&
+                context.read<CarouselStateProvider>().currentAppState !=
+                    AppState.fullscreenAd, () {
+          _reportFailure();
+          if (mounted) setState(() => _error = '廣告播放停滯');
+          _releaseVideoController(forceDispose: true);
+        });
         _syncMediaStateFromContext();
       } else if (_isActiveGeneration(generation)) {
+        _reportFailure();
         _setStateIfActive(generation, () {
           _error = null;
           _isLoading = false;
@@ -214,6 +229,7 @@ class TopAdWidgetState extends State<TopAdWidget> with WidgetsBindingObserver {
       if (_isActiveGeneration(generation)) {
         _setStateIfActive(generation, () {
           _error = 'Could not create video player.';
+          _reportFailure();
           _isLoading = false;
         });
       }
@@ -247,6 +263,7 @@ class TopAdWidgetState extends State<TopAdWidget> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _watchdog.stop();
     _isDisposed = true;
     WidgetsBinding.instance.removeObserver(this);
     _loadGeneration++;
@@ -361,7 +378,7 @@ class TopAdWidgetState extends State<TopAdWidget> with WidgetsBindingObserver {
               const CircularProgressIndicator(),
               const SizedBox(height: 12),
               Text(
-                '正在下載廣告內容... (${_retryCount > 0 ? '重試 $_retryCount/$_maxRetries' : ''})',
+                '正在下載廣告內容...',
                 style: const TextStyle(fontSize: 14, color: Colors.grey),
                 textAlign: TextAlign.center,
               ),
@@ -433,10 +450,15 @@ class TopAdWidgetState extends State<TopAdWidget> with WidgetsBindingObserver {
         contentWidget = SizedBox.expand(
           child: Image.file(
             File(_localFilePath!),
+            cacheWidth: (MediaQuery.sizeOf(context).width *
+                    MediaQuery.devicePixelRatioOf(context))
+                .round()
+                .clamp(1, 1600),
             fit: BoxFit.fill, // 忽略比例，彻底填满区域
             width: double.infinity,
             height: double.infinity,
             errorBuilder: (context, error, stackTrace) {
+              _reportFailure();
               WidgetsBinding.instance.addPostFrameCallback((_) {
                 if (mounted && _error == null) {
                   setState(() {

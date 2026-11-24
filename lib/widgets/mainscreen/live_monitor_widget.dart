@@ -33,6 +33,25 @@ class LiveMonitorWidgetState extends State<LiveMonitorWidget>
     with AutomaticKeepAliveClientMixin, WidgetsBindingObserver {
   List<WebViewController>? _controllers;
   late List<bool> _loadingStates;
+  final _loadDeadlines = <int, Timer>{};
+
+  void _setLoadDeadline(int index, WebViewController controller) {
+    _loadDeadlines.remove(index)?.cancel();
+    _loadDeadlines[index] = Timer(const Duration(seconds: 15), () {
+      if (!_isCurrentController(index, controller)) return;
+      setState(() {
+        _loadingStates[index] = false;
+        _lastErrorReason[index] = '載入逾時';
+      });
+    });
+  }
+
+  bool _isCurrentController(int index, WebViewController controller) =>
+      mounted &&
+      !_isDisposed &&
+      _controllers != null &&
+      index < _controllers!.length &&
+      identical(_controllers![index], controller);
   bool _isInitialized = false;
   bool _isDisposed = false;
 
@@ -246,17 +265,21 @@ class LiveMonitorWidgetState extends State<LiveMonitorWidget>
         controller.setNavigationDelegate(
           NavigationDelegate(
             onPageStarted: (String url) {
-              if (mounted && !_isDisposed && index < _loadingStates.length) {
-                setState(() => _loadingStates[index] = true);
-              }
+              if (!_isCurrentController(index, controller)) return;
+              _setLoadDeadline(index, controller);
+              setState(() {
+                _loadingStates[index] = true;
+                _lastErrorReason[index] = '';
+              });
             },
             onPageFinished: (String url) async {
-              if (mounted && !_isDisposed) {
-                setState(() => _loadingStates[index] = false);
-              }
+              if (!_isCurrentController(index, controller)) return;
+              _loadDeadlines.remove(index)?.cancel();
+              setState(() => _loadingStates[index] = false);
 
               // 專業方式禁用全屏功能
-              await _controllers![index].runJavaScript('''
+              try {
+                await controller.runJavaScript('''
                 (function() {
                   'use strict';
                   
@@ -449,8 +472,17 @@ class LiveMonitorWidgetState extends State<LiveMonitorWidget>
                   
                 })();
               ''');
+              } catch (_) {/* Controller may exit during navigation. */}
             },
             onWebResourceError: (WebResourceError error) {
+              if (!_isCurrentController(index, controller)) return;
+              if (error.isForMainFrame == true) {
+                _loadDeadlines.remove(index)?.cancel();
+                setState(() {
+                  _loadingStates[index] = false;
+                  _lastErrorReason[index] = '監控暫不可用';
+                });
+              }
               // 记录到健康检查
               if (index < _frameErrorCount.length) {
                 _frameErrorCount[index]++;
@@ -498,13 +530,18 @@ class LiveMonitorWidgetState extends State<LiveMonitorWidget>
       if (mounted && !_isDisposed && i < _streamUrls.length) {
         // 并行发起所有加载请求
         try {
-          loadFutures.add(
-              _controllers![i].loadRequest(Uri.parse(_streamUrls[i])).timeout(
-            const Duration(seconds: 15),
-            onTimeout: () {
-              throw TimeoutException('WebView load timeout');
-            },
-          ));
+          final controller = _controllers![i];
+          _setLoadDeadline(i, controller);
+          loadFutures.add(controller
+              .loadRequest(Uri.parse(_streamUrls[i]))
+              .timeout(const Duration(seconds: 15))
+              .catchError((Object _) {
+            if (!_isCurrentController(i, controller)) return;
+            setState(() {
+              _loadingStates[i] = false;
+              _lastErrorReason[i] = '監控載入失敗';
+            });
+          }));
         } catch (_) {
           if (i < _frameErrorCount.length) {
             _frameErrorCount[i]++;
@@ -821,6 +858,10 @@ class LiveMonitorWidgetState extends State<LiveMonitorWidget>
     WidgetsBinding.instance.removeObserver(this);
 
     _isDisposed = true;
+    for (final timer in _loadDeadlines.values) {
+      timer.cancel();
+    }
+    _loadDeadlines.clear();
     _stopVideoHealthCheck(); // 停止健康检查
     _controllers?.clear();
     _controllers = null;
@@ -909,6 +950,7 @@ class LiveMonitorWidgetState extends State<LiveMonitorWidget>
                   child: _CameraViewWidget(
                     controller: _controllers![index],
                     isLoading: _loadingStates[index],
+                    error: _lastErrorReason[index],
                     streamName: _streamNames[index],
                   ),
                 );
@@ -1031,11 +1073,13 @@ class _CameraViewWidget extends StatelessWidget {
   final WebViewController controller;
   final bool isLoading;
   final String streamName;
+  final String error;
 
   const _CameraViewWidget({
     required this.controller,
     required this.isLoading,
     required this.streamName,
+    required this.error,
   });
 
   @override
@@ -1068,6 +1112,10 @@ class _CameraViewWidget extends StatelessWidget {
                 ],
               ),
             ),
+          if (!isLoading && error.isNotEmpty)
+            Center(
+                child:
+                    Text(error, style: const TextStyle(color: Colors.white))),
           Positioned(
             top: 4,
             right: 4,

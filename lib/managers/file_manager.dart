@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
+import 'playback_work_queue.dart';
 import 'package:dio/dio.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
@@ -10,10 +13,19 @@ class FileManager {
   final Logger _logger = Logger();
   static const String _cacheSubDir = 'file_cache';
 
-  FileManager({Dio? dio}) : _dio = dio ?? Dio();
+  static final _inFlight = <String, MediaWork<File>>{};
+  final Future<Directory> Function() _documentsDirectory;
+
+  FileManager({Dio? dio, Future<Directory> Function()? documentsDirectory})
+      : _documentsDirectory =
+            documentsDirectory ?? getApplicationDocumentsDirectory,
+        _dio = dio ??
+            Dio(BaseOptions(
+                connectTimeout: const Duration(seconds: 8),
+                receiveTimeout: const Duration(seconds: 12)));
 
   Future<String> _getCacheDirectoryPath() async {
-    final Directory appDir = await getApplicationDocumentsDirectory();
+    final Directory appDir = await _documentsDirectory();
     final String cachePath = p.join(appDir.path, _cacheSubDir);
     final Directory cacheDir = Directory(cachePath);
     if (!await cacheDir.exists()) {
@@ -23,33 +35,63 @@ class FileManager {
     return cachePath;
   }
 
-  Future<File?> getFile(FileModel fileModel) async {
+  Future<File?> getFile(FileModel fileModel, {bool prefetch = false}) async {
     try {
-      final String cacheDirPath = await _getCacheDirectoryPath();
-      // Use MD5 as filename to ensure uniqueness and integrity if needed, or just use the original filename from URL
-      // For simplicity, let's use the last part of the URL as a potential filename and append md5 for uniqueness.
-      final String fileNameFromUrl = p.basename(Uri.parse(fileModel.url).path);
-      final String localFileName = '${fileModel.md5}_$fileNameFromUrl';
-      final String localFilePath = p.join(cacheDirPath, localFileName);
-
-      final File localFile = File(localFilePath);
-
-      if (await localFile.exists()) {
-        // _logger.i('File found in cache: $localFilePath');
-        // Optionally, add a check here to verify file integrity using MD5 if required.
-        fileModel.localFilePath = localFilePath;
-        return localFile;
+      final dir = await _getCacheDirectoryPath();
+      final uri = Uri.parse(fileModel.url);
+      if (!{'http', 'https'}.contains(uri.scheme) || uri.host.isEmpty)
+        return null;
+      final name =
+          p.basename(uri.path).replaceAll(RegExp(r'[^a-zA-Z0-9_.-]'), '_');
+      final key = fileModel.md5.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+      final identity = key.isEmpty
+          ? sha256.convert(uri.toString().codeUnits).toString()
+          : key;
+      final file = File(p.join(dir, '${identity}_$name'));
+      if (await file.exists() && await file.length() > 0) {
+        fileModel.localFilePath = file.path;
+        return file;
       }
-
-      // _logger.i('Downloading file from ${fileModel.url} to $localFilePath');
-      await _dio.download(fileModel.url, localFilePath);
-      // _logger.i('File downloaded successfully: $localFilePath');
-      fileModel.localFilePath = localFilePath;
-      return localFile;
-    } catch (e, stackTrace) {
-      _logger.e('Error in getFile for ${fileModel.url}',
-          error: e, stackTrace: stackTrace);
+      final priority =
+          prefetch ? MediaPriority.prefetch : MediaPriority.visible;
+      final job = _inFlight.putIfAbsent(
+          file.path,
+          () => PlaybackWorkQueue.shared
+              .add(priority, () => _download(uri, file, fileModel.md5)));
+      job.promote(priority);
+      try {
+        final result = await job.result;
+        fileModel.localFilePath = result.path;
+        return result;
+      } finally {
+        if (identical(_inFlight[file.path], job)) _inFlight.remove(file.path);
+      }
+    } catch (e) {
+      _logger.w('Media file unavailable', error: e);
       return null;
+    }
+  }
+
+  Future<File> _download(Uri uri, File target, String checksum) async {
+    final partial = File('${target.path}.part');
+    final cancel = CancelToken();
+    final deadline = Timer(
+        const Duration(seconds: 45), () => cancel.cancel('media deadline'));
+    try {
+      if (await target.exists() && await target.length() > 0) return target;
+      await _dio.downloadUri(uri, partial.path, cancelToken: cancel);
+      if (await partial.length() == 0)
+        throw const FormatException('Empty media');
+      if (RegExp(r'^[a-fA-F0-9]{32}$').hasMatch(checksum)) {
+        final digest = await md5.bind(partial.openRead()).first;
+        if (digest.toString() != checksum.toLowerCase()) {
+          throw const FormatException('Media checksum mismatch');
+        }
+      }
+      return await partial.rename(target.path);
+    } finally {
+      deadline.cancel();
+      if (await partial.exists()) await partial.delete();
     }
   }
 

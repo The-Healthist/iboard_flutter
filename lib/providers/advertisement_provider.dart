@@ -1,3 +1,6 @@
+import '../managers/file_manager.dart';
+import '../managers/playlist_refresh.dart';
+import '../utils/ad_carousel_equality.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:iboard_app/http/api_client.dart';
@@ -20,6 +23,8 @@ class AdvertisementProvider extends ChangeNotifier {
   static const String _fullCarouselAdvertisementsKey =
       'full_carousel_advertisements';
 
+  final FileManager _files;
+  bool _disposed = false;
   final ApiClient _apiClient;
   final AppDataProvider _appDataProvider;
 
@@ -30,6 +35,7 @@ class AdvertisementProvider extends ChangeNotifier {
   List<AdModel> _advertisements = [];
   List<AdModel> _topCarouselAdvertisements = [];
   List<AdModel> _fullCarouselAdvertisements = [];
+  late final Future<void> cacheReady;
   bool _isLoading = false;
   String? _error;
   Timer? _updateTimer;
@@ -56,11 +62,15 @@ class AdvertisementProvider extends ChangeNotifier {
   bool get isPeriodicUpdateActive => _isPeriodicUpdateActive;
   ApiClient get apiClient => _apiClient; // 添加apiClient getter用于比较
 
-  AdvertisementProvider(this._apiClient, this._appDataProvider) {
-    _loadAdvertisementsFromCache();
-    _loadCarouselAdvertisementsFromCache();
-    // 監聽登入狀態，登入後再啟動定時更新
-    _appDataProvider.addListener(_onAppDataChanged);
+  AdvertisementProvider(this._apiClient, this._appDataProvider,
+      {FileManager? fileManager})
+      : _files = fileManager ?? FileManager() {
+    cacheReady = Future.wait([
+      _loadAdvertisementsFromCache(),
+      _loadCarouselAdvertisementsFromCache()
+    ]).then((_) {
+      if (!_disposed) _initializeCarouselProvidersWithCache();
+    });
   }
 
   List<AdModel> _parseAdvertisementList(Object? value) {
@@ -106,14 +116,6 @@ class AdvertisementProvider extends ChangeNotifier {
     } catch (e) {
       _logger.w('廣告緩存JSON格式無效', error: e);
       return [];
-    }
-  }
-
-  ///1, 監聽AppDataProvider變更以啟動定時更新
-  void _onAppDataChanged() {
-    if (_appDataProvider.isLoggedIn && !_isPeriodicUpdateActive) {
-      _logger.i('AppDataProvider已登入，啟動廣告定時更新');
-      startPeriodicUpdate();
     }
   }
 
@@ -231,46 +233,13 @@ class AdvertisementProvider extends ChangeNotifier {
     await _loadFullCarouselAdvertisementsFromCache();
   }
 
-  ///8，清除广告数据缓存
-  ///4，检查顶部广告轮播数据是否发生了变化
-  bool _hasTopCarouselDataChanged(List<AdModel> newTopCarouselAds) {
-    if (_topCarouselAdvertisements.length != newTopCarouselAds.length) {
-      return true;
-    }
-
-    // 判断广告list是否变化(只需要比对id即可比对顺序和数据是否对的上)
-    for (int i = 0; i < _topCarouselAdvertisements.length; i++) {
-      final old = _topCarouselAdvertisements[i];
-      final newer = newTopCarouselAds[i];
-      if (old.id != newer.id) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  ///5，检查全屏广告轮播数据是否发生了变化
-  bool _hasFullCarouselDataChanged(List<AdModel> newFullCarouselAds) {
-    if (_fullCarouselAdvertisements.length != newFullCarouselAds.length) {
-      return true;
-    }
-
-    // 判断广告list是否变化(只需要比对id即可比对顺序和数据是否对的上)
-    for (int i = 0; i < _fullCarouselAdvertisements.length; i++) {
-      final old = _fullCarouselAdvertisements[i];
-      final newer = newFullCarouselAds[i];
-      if (old.id != newer.id) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  ///6，检查数据是否真的发生了变化
   @override
   void dispose() {
+    _disposed = true;
     stopPeriodicUpdate();
-    _appDataProvider.removeListener(_onAppDataChanged);
+    // 清理Provider引用
+    _topAdCarouselProvider = null;
+    _fullscreenAdProvider = null;
     super.dispose();
   }
 
@@ -331,7 +300,41 @@ class AdvertisementProvider extends ChangeNotifier {
   ///7，智能对比更新广告列表
   // Interface to fetch/update advertisements
   ///14，抓取/更新輪播廣告數據（支持強制初始化）
+  Future<void> _refreshRegion({required bool top}) async {
+    final raw = await (top
+        ? _apiClient.getCarouselTopAdvertisements()
+        : _apiClient.getCarouselFullAdvertisements());
+    final items = _parseAdvertisementList(raw);
+    if (raw.isNotEmpty && items.isEmpty)
+      throw const FormatException('Invalid ad playlist');
+    await refreshPlaylist<AdModel>(
+      previous: top ? _topCarouselAdvertisements : _fullCarouselAdvertisements,
+      incoming: items,
+      id: (ad) => ad.id,
+      sameMedia: (a, b) => a.file.url == b.file.url && a.file.md5 == b.file.md5,
+      prepare: (ad) async =>
+          !_disposed && await _files.getFile(ad.file, prefetch: true) != null,
+      publish: (next) async {
+        if (_disposed) return;
+        final old =
+            top ? _topCarouselAdvertisements : _fullCarouselAdvertisements;
+        if (areCarouselAdListsEqual(old, next)) return;
+        if (top) {
+          _topCarouselAdvertisements = next;
+          await _topAdCarouselProvider?.updateCarouselList(next);
+          await _saveTopCarouselAdvertisementsToCache(next);
+        } else {
+          _fullCarouselAdvertisements = next;
+          await _fullscreenAdProvider?.updateCarouselList(next);
+          await _saveFullCarouselAdvertisementsToCache(next);
+        }
+        if (!_disposed) notifyListeners();
+      },
+    );
+  }
+
   Future<void> fetchAdvertisements({bool forceInit = false}) async {
+    if (_disposed) return;
     if (_appDataProvider.token == null) {
       _error = "Authentication token is missing. Cannot fetch advertisements.";
       _logger.w(_error);
@@ -353,58 +356,10 @@ class AdvertisementProvider extends ChangeNotifier {
     try {
       _logger.i('Fetching advertisements from building...');
 
-      // 并行获取所有轮播数据
-      final List<Future> futures = [
-        _apiClient.getCarouselTopAdvertisements(),
-        _apiClient.getCarouselFullAdvertisements(),
-      ];
-
-      final List results = await Future.wait(futures);
-
-      // 处理顶部广告轮播数据
-      final List<Map<String, dynamic>> topCarouselData =
-          results[0] as List<Map<String, dynamic>>;
-      final List<AdModel> newTopCarouselAds =
-          _parseAdvertisementList(topCarouselData);
-
-      // 处理全屏广告轮播数据
-      final List<Map<String, dynamic>> fullCarouselData =
-          results[1] as List<Map<String, dynamic>>;
-      final List<AdModel> newFullCarouselAds =
-          _parseAdvertisementList(fullCarouselData);
-      // 检查顶部广告轮播数据是否变化或強制初始化
-      final bool hasTopCarouselChanges =
-          forceInit ? true : _hasTopCarouselDataChanged(newTopCarouselAds);
-      if (hasTopCarouselChanges) {
-        _topCarouselAdvertisements = List<AdModel>.from(newTopCarouselAds);
-        await _saveTopCarouselAdvertisementsToCache(_topCarouselAdvertisements);
-
-        // 通知轮播Provider更新数据
-        if (_topAdCarouselProvider != null) {
-          _topAdCarouselProvider!
-              .updateCarouselList(_topCarouselAdvertisements);
-        }
-      } else {
-        _logger.i('顶部广告轮播数据无变化，跳过更新操作');
-      }
-
-      // 检查全屏广告轮播数据是否变化或強制初始化
-      final bool hasFullCarouselChanges =
-          forceInit ? true : _hasFullCarouselDataChanged(newFullCarouselAds);
-      if (hasFullCarouselChanges) {
-        _logger.i('检测到全屏广告轮播数据变化，开始更新...');
-        _fullCarouselAdvertisements = List<AdModel>.from(newFullCarouselAds);
-        await _saveFullCarouselAdvertisementsToCache(
-            _fullCarouselAdvertisements);
-
-        // 通知轮播Provider更新数据
-        if (_fullscreenAdProvider != null) {
-          _fullscreenAdProvider!
-              .updateCarouselList(_fullCarouselAdvertisements);
-        }
-      } else {
-        _logger.i('全屏广告轮播数据无变化，跳过更新操作');
-      }
+      await cacheReady;
+      // The two regions refresh independently; one failed endpoint cannot stop the other.
+      await Future.wait(
+          [_refreshRegion(top: true), _refreshRegion(top: false)]);
 
       _logger.i('Advertisement update completed. Top carousel: '
           '${_topCarouselAdvertisements.length}, Full carousel: '
@@ -415,31 +370,8 @@ class AdvertisementProvider extends ChangeNotifier {
       _logger.e('Failed to fetch advertisements (ApiException)',
           error: e, stackTrace: e.errorData is StackTrace ? e.errorData : null);
 
-      // 检查是否是 token 过期错误
-      if (e.statusCode == 401 ||
-          e.message.toLowerCase().contains('token is expired')) {
-        _logger.w('Token expired detected, attempting to refresh token...');
-        try {
-          // 尝试重新登录获取新 token
-          await _appDataProvider.initializeAndLogin();
-          if (_appDataProvider.isLoggedIn) {
-            _logger
-                .i('Token refresh successful, retrying advertisement fetch...');
-            // 设置标志位防止递归调用导致的问题
-            _isLoading = false; // 重置状态
-            // 递归调用自己重试 (只重试一次，避免无限循环)
-            await fetchAdvertisements();
-            return; // 成功后直接返回，不执行后续的错误处理
-          } else {
-            _error = 'Token refresh failed: Unable to re-authenticate';
-          }
-        } catch (refreshError) {
-          _logger.e('Token refresh failed', error: refreshError);
-          _error = 'Token expired and refresh failed: $refreshError';
-        }
-      } else {
-        _error = 'Failed to fetch advertisements: ${e.message}';
-      }
+      // ApiClient already coalesces token refresh and retries once.
+      _error = 'Failed to fetch advertisements: ${e.message}';
       // 网络错误或其他错误时不清除现有数据，保持现状
     } catch (e, stackTrace) {
       _logger.e('An unexpected error occurred while fetching advertisements',
@@ -479,7 +411,7 @@ class AdvertisementProvider extends ChangeNotifier {
           '错误处理完成，保持现有广告数据: ${_advertisements.length}个广告，${_topCarouselAdvertisements.length}个顶部轮播广告，${_fullCarouselAdvertisements.length}个全屏轮播广告');
     } finally {
       _isLoading = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 

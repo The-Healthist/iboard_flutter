@@ -239,12 +239,23 @@ class PreciseVideoPoolManager {
         _initializingKeys.add(key);
 
         try {
-          await wrapper.controller.initialize();
+          await wrapper.controller
+              .initialize()
+              .timeout(const Duration(seconds: 8));
 
           //  初始化成功，添加到已初始化列表
           _initializedControllers.add(key);
           _lastUsed[key] = DateTime.now();
         } catch (e) {
+          if (identical(_controllerPool[key], wrapper)) {
+            _controllerPool.remove(key);
+            _initializedControllers.remove(key);
+            _lastUsed.remove(key);
+            unawaited(_safeDisposeController(wrapper.controller, key).timeout(
+              const Duration(seconds: 3),
+              onTimeout: () {},
+            ));
+          }
           onError?.call();
           return null;
         } finally {
@@ -863,7 +874,7 @@ class PreciseVideoPoolManager {
 
       //  关键：使用try-catch包围dispose，参考video_player.dart的dispose实现
       // video_player.dart中的dispose方法会检查_isDisposed标志
-      await controller.dispose();
+      await controller.dispose().timeout(const Duration(seconds: 3));
     } catch (e) {
       // 捕获所有可能的dispose错误
       final errorMsg = e.toString();

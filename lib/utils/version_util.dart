@@ -86,7 +86,7 @@ class VersionUtil {
   ///7. 验证版本号格式
   static bool isValidVersionFormat(String version) {
     final RegExp versionRegex = RegExp(r'^\d+(\.\d+)*$');
-    return versionRegex.hasMatch(version);
+    return versionRegex.hasMatch(version.trim());
   }
 
   ///8. 验证构建号格式

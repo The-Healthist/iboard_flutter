@@ -20,14 +20,14 @@ class CarouselController {
 
     // Apply any pending smart update when attaching
     if (_pendingWidgetMap != null && _pendingOrderedKeys != null) {
-      try {
-        _state?.smartUpdateCarousel(_pendingWidgetMap!, _pendingOrderedKeys!);
-      } catch (e) {
-        // ignore errors applying pending update
-      } finally {
-        _pendingWidgetMap = null;
-        _pendingOrderedKeys = null;
-      }
+      final map = _pendingWidgetMap!;
+      final keys = _pendingOrderedKeys!;
+      _pendingWidgetMap = null;
+      _pendingOrderedKeys = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (identical(_state, state) && state.mounted)
+          state.smartUpdateCarousel(map, keys);
+      });
     }
   }
 
@@ -274,11 +274,15 @@ class _CarouselWidgetState extends State<CarouselWidget>
   void smartUpdateCarousel(
       Map<String, Widget> newWidgetMap, List<String> newOrderedKeys) {
     if (newOrderedKeys.isEmpty) {
-      // Keep the current frame when an async refresh temporarily has no data.
-      // Clearing immediately causes a visible placeholder flash between states.
+      _widgetMap.clear();
+      _widgetKeys.clear();
+      clearCarouselArray();
       return;
     }
 
+    final previousKey = _currentIndex >= 0 && _currentIndex < _widgetKeys.length
+        ? _widgetKeys[_currentIndex]
+        : null;
     setState(() {
       // 智能更新Map：只更新变化的部分
       // 1. 添加新的widgets
@@ -297,9 +301,12 @@ class _CarouselWidgetState extends State<CarouselWidget>
       // 4. 根据新顺序生成widget列表
       _widgets = _widgetKeys.map((key) => _widgetMap[key]!).toList();
 
-      // 5. 智能定位：保持当前索引，如果超出范围则调整
-      if (_currentIndex >= _widgets.length) {
-        _currentIndex = _widgets.isNotEmpty ? _widgets.length - 1 : 0;
+      final retained =
+          previousKey == null ? -1 : _widgetKeys.indexOf(previousKey);
+      if (retained >= 0) {
+        _currentIndex = retained;
+      } else if (_currentIndex >= _widgets.length) {
+        _currentIndex = _widgets.length - 1;
       }
     });
 

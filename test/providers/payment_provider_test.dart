@@ -130,7 +130,7 @@ void main() {
 
       await notifier.selectUnit('u1');
 
-      expect(notifier.state.errorMessage, contains('載入账单失敗'));
+      expect(notifier.state.errorMessage, contains('載入賬單失敗'));
 
       fakeClient
         ..throwOnBills = false
@@ -269,6 +269,29 @@ void main() {
       expect(notifier.state.errorMessage, '支付失敗：insufficient funds');
     });
 
+    test('deduplicates creation and ignores a response after leaving payment',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final bill = _bill();
+      final response = Completer<Map<String, dynamic>>();
+      final gateway = _FakePaymentGateway()..createCompleter = response;
+      final notifier = PaymentNotifier()..setPaymentGateway(gateway);
+      addTearDown(notifier.dispose);
+      notifier.debugSetState(_payableState(selectedBills: [bill]));
+      final first = notifier.createWechatPayment(selectedBills: [bill]);
+      await notifier.createWechatPayment(selectedBills: [bill]);
+      await gateway.createStarted.future.timeout(const Duration(seconds: 2));
+      notifier.resetPayment();
+      response.complete({'payData': 'late', 'state': 0});
+      await first;
+      expect(gateway.createCount, 1);
+      expect(notifier.state.paymentResponse, isNull);
+      notifier.debugSetState(_payableState(selectedBills: [bill]));
+      expect(notifier.pendingOrderNo, gateway.lastOrderNo);
+      await notifier.createWechatPayment(selectedBills: [bill]);
+      expect(gateway.createCount, 1);
+    });
+
     test('payment status polling times out pending payments', () async {
       SharedPreferences.setMockInitialValues({});
       final bill = _bill(amount: 100);
@@ -285,7 +308,8 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
 
       expect(notifier.state.status, PaymentStatus.failed);
-      expect(notifier.state.errorMessage, '支付超時，請重新嘗試');
+      expect(notifier.pendingOrderNo, fakeGateway.lastOrderNo);
+      expect(notifier.state.errorMessage, contains('付款結果待確認'));
       expect(fakeGateway.lastQueryOrderNo, isNull);
     });
 
@@ -314,7 +338,8 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 10));
 
       expect(notifier.state.status, PaymentStatus.failed);
-      expect(notifier.state.errorMessage, '支付超時，請重新嘗試');
+      expect(notifier.pendingOrderNo, fakeGateway.lastOrderNo);
+      expect(notifier.state.errorMessage, contains('付款結果待確認'));
       expect(fakeGateway.queryCount, queryCountAfterTimeout);
     });
 
@@ -441,6 +466,9 @@ class _FakePaymentGateway implements PaymentGateway {
   String? lastQueryOrderNo;
   String? lastQueryPaymentMethod;
   int queryCount = 0;
+  int createCount = 0;
+  final createStarted = Completer<void>();
+  Completer<Map<String, dynamic>>? createCompleter;
   Completer<Map<String, dynamic>>? queryCompleter;
   Map<String, dynamic> queryResponse = const {
     'payOrderId': 'pay-order-1',
@@ -459,6 +487,7 @@ class _FakePaymentGateway implements PaymentGateway {
     String? returnUrl,
   }) async {
     _captureCreate(PaymentMethod.wechat, orderNo, amount, subject, body);
+    if (createCompleter != null) return createCompleter!.future;
     return const {
       'payOrderId': 'pay-order-1',
       'payData': 'qr-data',
@@ -514,6 +543,8 @@ class _FakePaymentGateway implements PaymentGateway {
     String subject,
     String? body,
   ) {
+    createCount++;
+    if (!createStarted.isCompleted) createStarted.complete();
     lastCreateMethod = method;
     lastOrderNo = orderNo;
     lastAmount = amount;

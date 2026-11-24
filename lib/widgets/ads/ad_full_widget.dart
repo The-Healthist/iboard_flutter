@@ -1,3 +1,4 @@
+import 'package:iboard_app/widgets/carousel/media_playback_watchdog.dart';
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 import 'package:iboard_app/managers/file_manager.dart';
@@ -11,6 +12,7 @@ import 'dart:io';
 class FullAdWidget extends StatefulWidget {
   final AdModel ad;
   final FileManager fileManager;
+  final VoidCallback? onMediaFailed;
   final Function(String adId, Duration position)?
       onVideoProgressChanged; // 视频进度变化回掉
   final VoidCallback? onVideoDisposed; // 视频资源释放完成回掉
@@ -20,6 +22,7 @@ class FullAdWidget extends StatefulWidget {
     super.key,
     required this.ad,
     required this.fileManager,
+    this.onMediaFailed,
     this.onVideoProgressChanged,
     this.onVideoDisposed,
     this.initialPlaybackPosition,
@@ -31,7 +34,18 @@ class FullAdWidget extends StatefulWidget {
 
 class _FullAdWidgetState extends State<FullAdWidget>
     with WidgetsBindingObserver {
+  final _watchdog = MediaPlaybackWatchdog();
+  bool _failed = false;
   VideoPlayerController? _videoController;
+
+  void _reportFailure() {
+    if (!mounted || _failed) return;
+    _failed = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.onMediaFailed?.call();
+    });
+  }
+
   bool _isVideoInitialized = false;
   bool _isLoadingVideo = false;
   String? _errorMessage;
@@ -44,7 +58,9 @@ class _FullAdWidgetState extends State<FullAdWidget>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _adFileFuture = widget.fileManager.getFile(widget.ad.file);
+    _adFileFuture = widget.fileManager
+        .getFile(widget.ad.file)
+        .timeout(const Duration(seconds: 12), onTimeout: () => null);
     // 在 initState 中尝试获取 FullscreenAdProvider
     WidgetsBinding.instance.addPostFrameCallback((_) {
       try {
@@ -70,7 +86,9 @@ class _FullAdWidgetState extends State<FullAdWidget>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.ad.file.url != widget.ad.file.url ||
         oldWidget.ad.file.localFilePath != widget.ad.file.localFilePath) {
-      _adFileFuture = widget.fileManager.getFile(widget.ad.file);
+      _adFileFuture = widget.fileManager
+          .getFile(widget.ad.file)
+          .timeout(const Duration(seconds: 12), onTimeout: () => null);
     }
   }
 
@@ -95,7 +113,7 @@ class _FullAdWidgetState extends State<FullAdWidget>
 
       _currentFilePath = localFile.path;
 
-      _videoController = await fullscreenAdProvider.preciseVideoPoolManager
+      final controller = await fullscreenAdProvider.preciseVideoPoolManager
           .getInitializedController(
         filePath: _currentFilePath!,
         videoType: precise.VideoType.fullAd,
@@ -111,59 +129,28 @@ class _FullAdWidgetState extends State<FullAdWidget>
         },
       );
 
-      if (_videoController != null) {
-        _videoController!.addListener(_onVideoProgressChanged);
-
-        if (_videoController!.value.isInitialized) {
-          try {
-            if (!_videoController!.value.isPlaying) {
-              await _videoController!.play();
-            }
-          } catch (playError) {
-            setState(() {
-              _isVideoInitialized = false;
-              _isLoadingVideo = false;
-              _errorMessage = null;
-            });
-            return;
-          }
-
-          setState(() {
-            _isVideoInitialized = true;
-            _isLoadingVideo = false;
-          });
-        } else {
-          int loadAttempts = 0;
-          const maxLoadAttempts = 10;
-
-          while (!_videoController!.value.isInitialized &&
-              loadAttempts < maxLoadAttempts &&
-              mounted) {
-            await Future.delayed(const Duration(milliseconds: 100));
-            loadAttempts++;
-          }
-
-          if (!_videoController!.value.isInitialized) {
-            throw Exception('视频加载超时，无法初始化');
-          }
-
-          if (!_videoController!.value.isPlaying) {
-            await _videoController!.play();
-          }
-
-          setState(() {
-            _isVideoInitialized = true;
-            _isLoadingVideo = false;
-          });
-        }
-      } else {
-        setState(() {
-          _isVideoInitialized = false;
-          _isLoadingVideo = false;
-          _errorMessage = null;
-        });
+      if (!mounted) {
+        if (controller != null)
+          await fullscreenAdProvider.preciseVideoPoolManager.releaseController(
+            filePath: localFile.path,
+            videoType: precise.VideoType.fullAd,
+            forceDispose: true,
+          );
+        return;
       }
+      if (controller == null) throw StateError('Video unavailable');
+      _videoController = controller;
+      controller.addListener(_onVideoProgressChanged);
+      _watchdog.watch(controller, () => mounted && !_isReleasing, () {
+        if (mounted) setState(() => _errorMessage = '廣告播放停滯');
+        _reportFailure();
+      });
+      setState(() {
+        _isVideoInitialized = true;
+        _isLoadingVideo = false;
+      });
     } catch (e) {
+      _reportFailure();
       if (mounted) {
         setState(() {
           _isLoadingVideo = false;
@@ -176,6 +163,7 @@ class _FullAdWidgetState extends State<FullAdWidget>
 
   @override
   void dispose() {
+    _watchdog.stop();
     WidgetsBinding.instance.removeObserver(this);
     if (_isReleasing) {
       super.dispose();
@@ -305,44 +293,22 @@ class _FullAdWidgetState extends State<FullAdWidget>
             height: double.infinity,
             child: Image.file(
               localFile,
+              cacheWidth: (MediaQuery.sizeOf(context).width *
+                      MediaQuery.devicePixelRatioOf(context))
+                  .round()
+                  .clamp(1, 1920),
               fit: BoxFit.fill,
               width: double.infinity,
               height: double.infinity,
               errorBuilder: (context, error, stackTrace) {
-                return _buildNetworkImage();
+                _reportFailure();
+                return _buildDefaultAd();
               },
             ),
           );
         }
 
-        return _buildDefaultAd();
-      },
-    );
-  }
-
-  ///8，構建網絡圖片
-  Widget _buildNetworkImage() {
-    return Image.network(
-      widget.ad.file.url,
-      fit: BoxFit.fill,
-      width: double.infinity,
-      height: double.infinity,
-      loadingBuilder: (context, child, loadingProgress) {
-        if (loadingProgress == null) return child;
-        return Container(
-          color: Colors.black,
-          child: Center(
-            child: CircularProgressIndicator(
-              value: loadingProgress.expectedTotalBytes != null
-                  ? loadingProgress.cumulativeBytesLoaded /
-                      loadingProgress.expectedTotalBytes!
-                  : null,
-              color: Colors.white,
-            ),
-          ),
-        );
-      },
-      errorBuilder: (context, error, stackTrace) {
+        _reportFailure();
         return _buildDefaultAd();
       },
     );

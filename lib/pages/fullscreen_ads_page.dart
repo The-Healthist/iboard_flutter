@@ -83,7 +83,7 @@ class FullscreenAdsPageState extends State<FullscreenAdsPage> {
           }
 
           // 检查是否正在加载
-          if (advertisementProvider.isLoading) {
+          if (fullAds.isEmpty && advertisementProvider.isLoading) {
             return _buildLoadingState();
           }
 

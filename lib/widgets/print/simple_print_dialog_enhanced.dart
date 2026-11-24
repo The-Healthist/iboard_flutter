@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:io';
 import 'dart:async';
 import 'dart:convert';
@@ -44,6 +46,9 @@ class SimplePrintDialogEnhancedState extends State<SimplePrintDialogEnhanced> {
 
   Timer? _autoCloseTimer;
   bool _isPrinting = false;
+  static final _activePrints = <String>{};
+  String _printKey(PrinterInfo printer) =>
+      'pending_print_${printer.ipAddress}_${widget.announcement.id}_${widget.announcement.file.id}';
   String? _printStatus; // 打印狀態消息
   bool _printSuccess = false; // 打印是否成功
 
@@ -161,6 +166,7 @@ class SimplePrintDialogEnhancedState extends State<SimplePrintDialogEnhanced> {
 
   ///3, 開始列印 - 完整流程（使用Base64打印）
   Future<void> _startPrint() async {
+    if (_isPrinting) return;
     if (widget.localFilePath == null) {
       setState(() {
         _hasCodeError = true;
@@ -235,201 +241,145 @@ class SimplePrintDialogEnhancedState extends State<SimplePrintDialogEnhanced> {
     String duplexType,
     int totalPages,
   ) {
-    Future.delayed(Duration.zero, () async {
+    final key = _printKey(printer);
+    if (!_activePrints.add(key)) {
+      setState(() {
+        _isPrinting = false;
+        _printStatus = '同一文件已有作業處理中';
+      });
+      return;
+    }
+    unawaited(() async {
+      final api = _printerProvider;
+      SharedPreferences? prefs;
+      String? reference;
       int? jobId;
+      int? submittedAt;
       try {
-        _logger.i(' [打印流程] 開始');
-
-        // 步驟1: 健康檢查香橙派服務
-        if (mounted) setState(() => _printStatus = '正在檢查香橙派服務...');
-        final healthOk = await _checkOrangePiHealth();
-        if (!healthOk) {
-          if (mounted) {
-            setState(() {
-              _printStatus = ' 香橙派服務離線，無法打印';
-              _printSuccess = false;
-              _isPrinting = false;
-            });
-          }
-          _logger.e(' [打印流程] 香橙派服務離線');
-          await _sendPrintCallback(printer, false, '香橙派服務離線', null);
-          _scheduleAutoClose(10);
-          return;
-        }
-
-        // 步驟2: 獲取打印前的作業列表
-        if (mounted) setState(() => _printStatus = '正在準備打印任務...');
-        final jobsBefore = await _getAllJobs(printer.ipAddress);
-        final jobIdsBefore = jobsBefore.keys.toSet();
-        _logger.i(' [打印流程] 打印前作業數: ${jobIdsBefore.length}');
-
-        // 步驟3: 讀取並發送PDF
-        final file = File(widget.localFilePath!);
-        if (!await file.exists()) {
-          if (mounted) {
-            setState(() {
-              _printStatus = ' PDF文件不存在';
-              _printSuccess = false;
-              _isPrinting = false;
-            });
-          }
-          _logger.e(' [打印流程] PDF文件不存在');
-          _scheduleAutoClose(10);
-          return;
-        }
-
-        final bytes = await file.readAsBytes();
-        final base64Data = base64Encode(bytes);
-        final filename = widget.localFilePath?.split('/').last ??
-            widget.announcement.file.url.split('/').last;
-
-        final printSettings = PrintSettings(
-          copies: copies,
-          colorMode: colorMode,
-          media: 'a4',
-          duplex: duplex,
-          duplexType: duplex ? duplexType : null,
-        );
-
-        if (mounted) setState(() => _printStatus = '正在發送打印任務...');
-        _logger.i(' [打印流程] 發送打印任務到 ${printer.displayName}');
-        final response = await _printerProvider?.printPdfBase64(
-          printerIp: printer.ipAddress,
-          base64Data: base64Data,
-          filename: filename,
-          title: widget.announcement.title,
-          settings: printSettings,
-        );
-
-        if (response == null || !response.success) {
-          final errorMsg = '打印任務提交失敗: ${response?.message ?? "未知錯誤"}';
-          if (mounted) {
-            setState(() {
-              _printStatus = ' $errorMsg';
-              _printSuccess = false;
-              _isPrinting = false;
-            });
-          }
-          _logger.e(' [打印流程] $errorMsg');
-          await _sendPrintCallback(printer, false, response?.message, null);
-          _scheduleAutoClose(10);
-          return;
-        }
-
-        jobId = response.cupsJobId!;
-        _logger.i(' [打印流程] 任務已提交 (Job ID: $jobId)');
-
-        // 步驟4: 獲取新增的作業
-        await Future.delayed(const Duration(seconds: 1));
-        final jobsAfter = await _getAllJobs(printer.ipAddress);
-        final newJobId = _findNewJob(jobIdsBefore, jobsAfter);
-
-        if (newJobId == null) {
-          _logger.w(' [打印流程] 未找到新作業，使用返回的Job ID: $jobId');
+        prefs = await SharedPreferences.getInstance();
+        final pending = prefs.getStringList(key);
+        if (pending != null && pending.length >= 3) {
+          reference = pending[0];
+          jobId = int.tryParse(pending[1]);
+          submittedAt = int.tryParse(pending[2]);
         } else {
-          _logger.i(' [打印流程] 找到新作業 ID: $newJobId');
-          jobId = newJobId;
-        }
-
-        // 步驟5: 智能監控打印作業
-        if (mounted) {
-          setState(() => _printStatus = '正在打印作業 $jobId，請稍候...');
-        }
-        _logger.i(' [打印流程] 開始監控作業 $jobId');
-        final printSuccess = await _monitorPrintJobSmart(
-          printer,
-          jobId,
-          copies,
-          jobsAfter,
-        );
-
-        // 步驟6: 獲取打印機狀態信息
-        _logger.i(' [打印流程] 獲取打印機狀態信息...');
-        final statusInfo = await _getPrinterStatusInfo(printer.ipAddress);
-        String? markerLevels;
-        String? stateReasons;
-
-        if (statusInfo != null) {
-          markerLevels = statusInfo['marker_levels'];
-          stateReasons = statusInfo['state_reasons'];
-          _logger.i(' [打印流程] 墨盒信息: $markerLevels');
-          _logger.i(' [打印流程] 狀態原因: $stateReasons');
-        }
-
-        // 步驟7: 發送回調
-        if (printSuccess) {
-          _logger.i(' [打印流程] 打印任務 $jobId 成功完成');
-          if (mounted) {
-            setState(() {
-              _printStatus = ' 打印任務 $jobId 成功！';
-              _printSuccess = true;
-              _isPrinting = false;
-            });
+          if (!await _checkOrangePiHealth()
+              .timeout(const Duration(seconds: 8))) {
+            throw StateError('打印服務暫不可用');
           }
-          await _sendPrintCallback(
-            printer,
-            true,
-            stateReasons,
-            markerLevels,
-          );
-          _scheduleAutoClose(10);
-        } else {
-          _logger.w(' [打印流程] 打印任務 $jobId 失敗或超時');
-
-          // 步驟7a: 取消所有活動作業,避免半死不活的job
-          _logger.i(' [打印流程] 取消所有活動作業...');
-          try {
-            final cancelSuccess =
-                await _printerProvider?.cancelAllJobs(printer.ipAddress);
-            if (cancelSuccess == true) {
-              _logger.i(' [打印流程] 成功取消所有活動作業');
-            }
-          } catch (e) {
-            _logger.e(' [打印流程] 取消作業失敗: $e');
+          if (!mounted) return;
+          final path = widget.localFilePath!;
+          final title = widget.announcement.title;
+          final file = File(path);
+          if (!await file.exists()) throw StateError('找不到 PDF 文件');
+          if (await file.length() > 20 * 1024 * 1024)
+            throw StateError('文件過大，請聯絡管理員打印');
+          final body = await compute(_readPrintPayload, path)
+              .timeout(const Duration(seconds: 20));
+          if (!mounted) return;
+          submittedAt = DateTime.now().millisecondsSinceEpoch;
+          final ref = 'iBoard-$submittedAt';
+          if (!await prefs.setStringList(key, [ref, '', '$submittedAt'])) {
+            throw StateError('無法記錄打印作業');
           }
-
-          final reason = await _getPrinterErrorReason(printer);
-          if (mounted) {
-            setState(() {
-              _printStatus = ' 任務 $jobId: $reason';
-              _printSuccess = false;
-              _isPrinting = false;
-            });
+          if (!mounted) {
+            await prefs.remove(key);
+            return;
           }
-          await _sendPrintCallback(
-            printer,
-            false,
-            stateReasons ?? reason,
-            markerLevels,
-          );
-          _scheduleAutoClose(10);
-        }
-      } catch (e) {
-        _logger.e(' [打印流程] 異常: $e');
-
-        // 異常情況下也取消所有活動作業
-        _logger.i(' [打印流程] 異常情況,取消所有活動作業...');
-        try {
-          final cancelSuccess =
-              await _printerProvider?.cancelAllJobs(printer.ipAddress);
-          if (cancelSuccess == true) {
-            _logger.i(' [打印流程] 成功取消所有活動作業');
+          reference = ref;
+          setState(() => _printStatus = '正在送出打印作業…');
+          final response = await api
+              ?.printPdfBase64(
+                printerIp: printer.ipAddress,
+                base64Data: body,
+                filename: '$ref.pdf',
+                title: '$ref $title',
+                settings: PrintSettings(
+                    copies: copies,
+                    colorMode: colorMode,
+                    media: 'a4',
+                    duplex: duplex,
+                    duplexType: duplex ? duplexType : null),
+              )
+              .timeout(const Duration(seconds: 35));
+          if (response != null && !response.success) {
+            await prefs.remove(key);
+            reference = null;
+            throw StateError(
+                response.message.isEmpty ? '打印服務拒絕了作業' : response.message);
           }
-        } catch (cancelError) {
-          _logger.e(' [打印流程] 取消作業失敗: $cancelError');
+          jobId = response?.cupsJobId;
+          if (jobId != null)
+            await prefs.setStringList(key, [ref, '$jobId', '$submittedAt']);
         }
 
-        if (mounted) {
+        if (!mounted) return;
+        // Look up the assigned id or the unique title we submitted. Never
+        // assume a different job that appeared on a shared printer is ours.
+        var status = 'unknown';
+        for (var i = 0; i < (pending == null ? 6 : 1) && mounted; i++) {
+          final jobs = await _getAllJobs(printer.ipAddress)
+              .timeout(const Duration(seconds: 8));
+          jobId ??= _jobByReference(jobs, reference);
+          if (jobId != null) {
+            await prefs
+                .setStringList(key, [reference, '$jobId', '$submittedAt']);
+            status = printerJobStateFromJobs(jobs, jobId);
+          }
+          if (const {'completed', 'canceled', 'cancelled', 'aborted', 'failed'}
+              .contains(status)) break;
+          if (pending == null && i < 5)
+            await Future<void>.delayed(const Duration(seconds: 3));
+        }
+        final done = const {
+          'completed',
+          'canceled',
+          'cancelled',
+          'aborted',
+          'failed'
+        }.contains(status);
+        if (done) await prefs.remove(key);
+        if (mounted)
           setState(() {
-            _printStatus = ' 打印流程異常: $e';
-            _printSuccess = false;
-            _isPrinting = false;
+            _printSuccess = status == 'completed';
+            _printStatus = status == 'completed'
+                ? '作業 $jobId 已完成'
+                : done
+                    ? '作業 $jobId 已結束（$status）'
+                    : '打印結果待確認：${jobId ?? reference}。再次點擊將查詢原作業。';
           });
+        if (done) {
+          await _sendPrintCallback(
+              printer, status == 'completed', status, null);
+          if (mounted) _scheduleAutoClose(10);
         }
-        await _sendPrintCallback(printer, false, e.toString(), null);
-        _scheduleAutoClose(10);
+      } catch (error) {
+        if (mounted)
+          setState(() {
+            _printSuccess = false;
+            _printStatus = reference == null
+                ? '無法打印：$error'
+                : '打印結果待確認：${jobId ?? reference}。再次點擊將查詢原作業。';
+          });
+      } finally {
+        _activePrints.remove(key);
+        if (mounted) setState(() => _isPrinting = false);
       }
-    });
+    }());
+  }
+
+  int? _jobByReference(Map<String, dynamic> jobs, String reference) {
+    for (final entry in jobs.entries) {
+      final job = _mapFromObject(entry.value);
+      if (job == null) continue;
+      final title =
+          job['title'] ?? job['job_name'] ?? job['job-name'] ?? job['name'];
+      if (title?.toString().split(' ').first == reference) {
+        return _intFromObject(job['cups_job_id']) ??
+            _intFromObject(job['job_id']);
+      }
+    }
+    return null;
   }
 
   ///4a, 調度自動關閉
@@ -459,45 +409,6 @@ class SimplePrintDialogEnhancedState extends State<SimplePrintDialogEnhanced> {
     }
   }
 
-  ///6, 智能監控打印作業（優化版）
-  Future<bool> _monitorPrintJobSmart(
-    PrinterInfo printer,
-    int cupsJobId,
-    int copies,
-    Map<String, dynamic> initialJobs,
-  ) async {
-    try {
-      // 第一次等待: (份數+2)/2 分鐘
-      final firstWait = Duration(minutes: (copies + 2) ~/ 2);
-      _logger.i(' [監控] 第一次等待 ${firstWait.inMinutes} 分鐘...');
-      await Future.delayed(firstWait);
-
-      // 從完整作業列表檢查狀態
-      var jobState =
-          await _getJobStateFromAllJobs(printer.ipAddress, cupsJobId);
-      if (jobState == 'completed') {
-        return true;
-      }
-
-      if (jobState == 'processing' || jobState == 'pending') {
-        // 第二次等待: (份數+2)/3 分鐘
-        final secondWait = Duration(minutes: (copies + 2) ~/ 3);
-        _logger.i(' [監控] 作業處理中，第二次等待 ${secondWait.inMinutes} 分鐘...');
-        await Future.delayed(secondWait);
-
-        jobState = await _getJobStateFromAllJobs(printer.ipAddress, cupsJobId);
-        if (jobState == 'completed') {
-          return true;
-        }
-      }
-
-      return false;
-    } catch (e) {
-      _logger.e(' [監控] 失敗: $e');
-      return false;
-    }
-  }
-
   ///7, 獲取所有作業
   Future<Map<String, dynamic>> _getAllJobs(String printerIp) async {
     try {
@@ -505,78 +416,6 @@ class SimplePrintDialogEnhancedState extends State<SimplePrintDialogEnhanced> {
       return normalizePrinterJobsById(allJobs?['jobs']);
     } catch (e) {
       return {};
-    }
-  }
-
-  ///7a, 從所有作業中獲取狀態
-  Future<String> _getJobStateFromAllJobs(
-      String printerIp, int cupsJobId) async {
-    try {
-      final jobs = await _getAllJobs(printerIp);
-      return printerJobStateFromJobs(jobs, cupsJobId);
-    } catch (e) {
-      return 'unknown';
-    }
-  }
-
-  ///7b, 找到新增的作業
-  int? _findNewJob(Set<String> oldJobIds, Map<String, dynamic> newJobs) {
-    return findNewPrinterJobId(oldJobIds, newJobs);
-  }
-
-  ///8, 獲取打印機錯誤原因
-  Future<String> _getPrinterErrorReason(PrinterInfo printer) async {
-    try {
-      final options =
-          await _printerProvider?.getPrinterOptions(printer.ipAddress);
-      if (options == null) return '打印機狀態未知';
-
-      final stateReasons = options.options['printer-state-reasons'] ?? 'none';
-      final reasons = stateReasons.split(',').map((e) => e.trim()).toList();
-
-      // 檢查是否有error級別的原因
-      for (final reason in reasons) {
-        final info = _getReasonInfo(reason);
-        if (info['severity'] == 'error') {
-          return info['message']!;
-        }
-      }
-
-      // 沒有error級別，返回通用錯誤
-      return '打印機出現錯誤，請聯繫管理人員';
-    } catch (e) {
-      return '無法獲取打印機狀態';
-    }
-  }
-
-  ///9, 獲取狀態原因信息（簡化版）
-  Map<String, String> _getReasonInfo(String reason) {
-    const reasons = {
-      'media-empty': {'severity': 'error', 'message': ' 紙張已用完'},
-      'media-jam': {'severity': 'error', 'message': ' 打印機卡紙'},
-      'marker-supply-empty': {'severity': 'error', 'message': ' 墨盒/碳粉已用完'},
-      'toner-empty': {'severity': 'error', 'message': ' 碳粉已用完'},
-      'door-open': {'severity': 'error', 'message': ' 打印機門未關閉'},
-      'cover-open': {'severity': 'error', 'message': ' 打印機蓋子打開'},
-      'offline': {'severity': 'error', 'message': ' 打印機離線'},
-    };
-
-    return reasons[reason] ?? {'severity': 'info', 'message': ' 未知狀態: $reason'};
-  }
-
-  ///10, 獲取打印機狀態信息(墨盒+狀態原因)
-  Future<Map<String, String?>?> _getPrinterStatusInfo(String printerIp) async {
-    try {
-      final options = await _printerProvider?.getPrinterOptions(printerIp);
-      if (options == null) return null;
-
-      return {
-        'marker_levels': options.options['marker-levels'],
-        'state_reasons': options.options['printer-state-reasons'],
-      };
-    } catch (e) {
-      _logger.w(' [狀態信息] 獲取失敗: $e');
-      return null;
     }
   }
 
@@ -662,6 +501,10 @@ class SimplePrintDialogEnhancedState extends State<SimplePrintDialogEnhanced> {
                         ),
                       ),
                     ),
+                    IconButton(
+                        tooltip: '關閉',
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.of(context).pop()),
                   ],
                 ),
               ),
@@ -1172,6 +1015,9 @@ class SimplePrintDialogEnhancedState extends State<SimplePrintDialogEnhanced> {
     );
   }
 }
+
+Future<String> _readPrintPayload(String path) async =>
+    base64Encode(await File(path).readAsBytes());
 
 @visibleForTesting
 Map<String, dynamic> normalizePrinterJobsById(Object? jobsValue) {

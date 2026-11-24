@@ -125,9 +125,12 @@ class ApiClient implements PaymentGateway {
 
     if (response.statusCode >= 200 && response.statusCode < 300) {
       // _logger.i('$apiName successful (Status: ${response.statusCode})');
-      if (decodedBody.isEmpty) {
-        return []; // Return empty list for empty successful response
-      }
+      final isPlaylist = const {
+        'getCarouselTopAdvertisements',
+        'getCarouselFullAdvertisements',
+        'getCarouselNotices'
+      }.contains(apiName);
+      if (decodedBody.isEmpty && !isPlaylist) return [];
       try {
         final decoded = json.decode(decodedBody);
 
@@ -144,12 +147,18 @@ class ApiClient implements PaymentGateway {
           );
         }
 
-        if (decoded is List) {
-          return _mapsFromJsonList(decoded);
-        } else if (decoded is Map &&
-            decoded.containsKey('data') &&
-            decoded['data'] is List) {
-          return _mapsFromJsonList(decoded['data'] as List);
+        final items = decoded is List
+            ? decoded
+            : decoded is Map
+                ? decoded['data']
+                : null;
+        if (items is List) {
+          if (isPlaylist &&
+              items.isNotEmpty &&
+              !items.any((item) => item is Map)) {
+            throw const FormatException('Invalid playlist entry');
+          }
+          return _mapsFromJsonList(items);
         } else {
           throw Exception(
               'Expected array response but got: ${decoded.runtimeType}');
@@ -254,13 +263,15 @@ class ApiClient implements PaymentGateway {
     required String apiNameForLog,
     bool isLoginRequest = false,
     bool isHealthTestRequest = false,
+    bool retry = true,
   }) async {
     // 執行帶有超時和重試的主請求。避免每個 API 前都做 healthTest；
     // 只有真實請求返回 401 時才刷新 token 並重試一次。
     http.Response? response;
     Exception? lastException;
 
-    for (int attempt = 1; attempt <= _maxRetryAttempts; attempt++) {
+    final attempts = retry ? _maxRetryAttempts : 1;
+    for (int attempt = 1; attempt <= attempts; attempt++) {
       try {
         // 應用超時到請求函數
         response = await requestFunction().timeout(
@@ -298,10 +309,10 @@ class ApiClient implements PaymentGateway {
           userFriendlyMessage = ' 網絡請求失敗，請稍後重試';
         }
 
-        if (attempt == _maxRetryAttempts) {
+        if (attempt == attempts) {
           // 最後一次嘗試失敗，拋出用戶友好的異常
           _logger.w(
-              '$apiNameForLog - 所有 $_maxRetryAttempts 次請求嘗試均失敗 (最後錯誤類型: $errorType): $e');
+              '$apiNameForLog - 所有 $attempts 次請求嘗試均失敗 (最後錯誤類型: $errorType): $e');
 
           // 拋出包含用戶友好消息的異常
           throw ApiException(
@@ -324,7 +335,10 @@ class ApiClient implements PaymentGateway {
     }
 
     // 處理主請求的 401。healthTest 自身不在這裡刷新，避免健康檢查遞歸。
-    if (response.statusCode == 401 && !isLoginRequest && !isHealthTestRequest) {
+    if (retry &&
+        response.statusCode == 401 &&
+        !isLoginRequest &&
+        !isHealthTestRequest) {
       _logger.w('為實際請求 $apiNameForLog 收到 401。嘗試刷新令牌。');
       if (onNeedsTokenRefresh == null) {
         _logger.w(
@@ -336,7 +350,8 @@ class ApiClient implements PaymentGateway {
         final newToken = await _initiateAndGetTokenRefreshFuture();
         if (newToken != null && newToken.isNotEmpty) {
           // 令牌為 $apiNameForLog 成功刷新。重試原始請求。
-          response = await requestFunction(); // 重試原始請求函數
+          response =
+              await requestFunction().timeout(_requestTimeout); // 重試原始請求函數
         } else {
           _logger.w('為 $apiNameForLog 刷新令牌未產生新令牌。原始 401 響應將被處理。');
           // 讓原始 401 響應返回給 _handleResponse
@@ -664,7 +679,8 @@ class ApiClient implements PaymentGateway {
 
     final http.Response response = await _sendRequest(
         () => http.get(url, headers: headers),
-        apiNameForLog: 'getAppVersion');
+        apiNameForLog: 'getAppVersion',
+        retry: false);
     return _handleResponse(response, 'getAppVersion');
   }
 
@@ -990,7 +1006,8 @@ class ApiClient implements PaymentGateway {
       final http.Response response = await _sendRequest(
           () => http.post(url,
               headers: _getPaymentHeaders(), body: json.encode(params)),
-          apiNameForLog: 'createWechatPayment');
+          apiNameForLog: 'createWechatPayment',
+          retry: false);
 
       final Map<String, dynamic> responseData =
           await _handleResponse(response, 'createWechatPayment');
@@ -1117,7 +1134,8 @@ class ApiClient implements PaymentGateway {
       final http.Response response = await _sendRequest(
           () => http.post(url,
               headers: _getPaymentHeaders(), body: json.encode(params)),
-          apiNameForLog: 'createAlipayPayment');
+          apiNameForLog: 'createAlipayPayment',
+          retry: false);
 
       final Map<String, dynamic> responseData =
           await _handleResponse(response, 'createAlipayPayment');
@@ -1191,7 +1209,8 @@ class ApiClient implements PaymentGateway {
       final http.Response response = await _sendRequest(
           () => http.post(url,
               headers: _getPaymentHeaders(), body: json.encode(params)),
-          apiNameForLog: 'createUnionpayPayment');
+          apiNameForLog: 'createUnionpayPayment',
+          retry: false);
 
       final Map<String, dynamic> responseData =
           await _handleResponse(response, 'createUnionpayPayment');

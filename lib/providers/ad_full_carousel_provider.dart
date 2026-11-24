@@ -46,10 +46,12 @@ class FullscreenAdProvider extends ChangeNotifier {
   static const int _defaultFullscreenAdDuration = 10; // 默认全屏广告播放时间（秒）
 
   //  新增：精确视频池管理器实例
-  final precise.PreciseVideoPoolManager _preciseVideoPoolManager =
-      precise.PreciseVideoPoolManager();
+  final precise.PreciseVideoPoolManager _preciseVideoPoolManager;
 
-  FullscreenAdProvider(this._appDataProvider) {
+  FullscreenAdProvider(this._appDataProvider,
+      {precise.PreciseVideoPoolManager? videoPool})
+      : _preciseVideoPoolManager =
+            videoPool ?? precise.PreciseVideoPoolManager() {
     // FullscreenAdProvider initialized with AppDataProvider, 轮播顺序由后台管理
   }
 
@@ -88,18 +90,29 @@ class FullscreenAdProvider extends ChangeNotifier {
 
   ///0，更新轮播广告列表（由AdvertisementProvider调用）
   Future<void> updateCarouselList(List<AdModel> newFullscreenAds) async {
-    // 检查数据是否真的发生了变化
-    if (_areAdsListsEqual(_fullscreenAds, newFullscreenAds)) {
-      return;
-    }
-
+    if (_areAdsListsEqual(_fullscreenAds, newFullscreenAds)) return;
+    final previous = getCurrentAd();
+    _failedUntil.removeWhere(
+        (key, _) => !newFullscreenAds.any((ad) => _identity(ad) == key));
     _fullscreenAds = List<AdModel>.from(newFullscreenAds);
-
-    _pendingWidgetUpdate = _isActive && !_isPaused;
-    if (!_pendingWidgetUpdate) {
+    final current = previous == null
+        ? -1
+        : _fullscreenAds
+            .indexWhere((ad) => _identity(ad) == _identity(previous));
+    if (current >= 0) {
+      _currentAdIndex = current;
+      // Recreate only when the index changed, to update its failure callback.
+      _widgetCache.removeWhere((key, _) =>
+          !key.startsWith('fullscreen_ad_${previous!.id}_${current}_'));
+    } else {
+      _currentAdIndex = 0;
+      _fullscreenTimer?.cancel();
       _clearAdWidgetCache();
+      if (_isActive && !_isPaused && _fullscreenAds.isNotEmpty)
+        startFullscreenAdTimer(0);
     }
-    notifyListeners();
+    if (_isActive && _fullscreenAds.isEmpty) onNoPlayableAd?.call();
+    if (!_isDisposed) notifyListeners();
   }
 
   /// 設置BuildContext用於發送通知（已移除，不再需要）
@@ -116,18 +129,8 @@ class FullscreenAdProvider extends ChangeNotifier {
   }
 
   ///2, 更新全屏广告数据
-  Future<void> updateFullscreenAds(List<AdModel> newAds) async {
-    // 检查数据是否真的发生了变化
-    if (_areAdsListsEqual(_fullscreenAds, newAds)) {
-      return;
-    }
-
-    // 直接更新广告列表（不再使用自定义顺序）
-    _fullscreenAds = List<AdModel>.from(newAds);
-
-    _clearAdWidgetCache();
-    notifyListeners();
-  }
+  Future<void> updateFullscreenAds(List<AdModel> newAds) =>
+      updateCarouselList(newAds);
 
   ///3, 检查两个广告列表是否相等
   bool _areAdsListsEqual(List<AdModel> list1, List<AdModel> list2) {
@@ -224,56 +227,95 @@ class FullscreenAdProvider extends ChangeNotifier {
   }
 
   ///10, 切换到下一个广告（私有方法）- 简化版本，移除通知机制避免冲突
+  final _failedUntil = <String, DateTime>{};
+  String _identity(AdModel ad) => '${ad.id}:${ad.file.md5}:${ad.file.url}';
+  bool _advancing = false;
+  VoidCallback? onNoPlayableAd;
+
+  bool _isAvailable(AdModel ad) =>
+      _failedUntil[_identity(ad)]?.isAfter(DateTime.now()) != true;
+  bool get hasPlayableAds => fullscreenAds.any(_isAvailable);
+
+  void reportFailure(AdModel ad, int index) {
+    if (!_isActive ||
+        _isPaused ||
+        index != _currentAdIndex ||
+        index >= fullscreenAds.length ||
+        _identity(fullscreenAds[index]) != _identity(ad)) return;
+    _failedUntil[_identity(ad)] =
+        DateTime.now().add(const Duration(minutes: 2));
+    _fullscreenTimer?.cancel();
+    unawaited(_nextAd());
+  }
+
   Future<void> _nextAd() async {
-    //  首要检查：如果已经退出全屏广告模式，直接返回
-    if (!_isActive) {
-      return;
-    }
+    if (_advancing) return;
+    _advancing = true;
+    try {
+      //  首要检查：如果已经退出全屏广告模式，直接返回
+      if (!_isActive) {
+        return;
+      }
 
-    //  强化状态检查：确保在每次操作前都检查状态
-    if (fullscreenAds.isEmpty || _isPaused) {
-      return;
-    }
+      //  强化状态检查：确保在每次操作前都检查状态
+      if (fullscreenAds.isEmpty || _isPaused) {
+        return;
+      }
 
-    //  双重检查：防止异步操作中的状态变化
-    if (fullscreenAds.isEmpty) {
-      return;
-    }
+      //  双重检查：防止异步操作中的状态变化
+      if (fullscreenAds.isEmpty) {
+        return;
+      }
 
-    // 切换前先释放旧全屏视频控制器，避免新旧 ExoPlayer 重叠导致内存峰值。
-    await _cleanupPreviousControllers();
+      // 切换前先释放旧全屏视频控制器，避免新旧 ExoPlayer 重叠导致内存峰值。
+      await _cleanupPreviousControllers();
 
-    // 切换到下一个广告索引
-    _currentAdIndex = (_currentAdIndex + 1) % fullscreenAds.length;
+      // 切换到下一个广告索引
+      if (!_isActive || _isPaused || fullscreenAds.isEmpty) return;
+      final start = _currentAdIndex;
+      for (var step = 1; step <= fullscreenAds.length; step++) {
+        final index = (start + step) % fullscreenAds.length;
+        if (_isAvailable(fullscreenAds[index])) {
+          _currentAdIndex = index;
+          break;
+        }
+      }
+      if (!hasPlayableAds) {
+        onNoPlayableAd?.call();
+        return;
+      }
 
-    // 检查是否有待更新的Widget
-    if (_pendingWidgetUpdate) {
-      _pendingWidgetUpdate = false;
-    }
+      // 检查是否有待更新的Widget
+      if (_pendingWidgetUpdate) {
+        _pendingWidgetUpdate = false;
+      }
 
-    _clearAdWidgetCache();
+      _clearAdWidgetCache();
 
-    // 重置时间记录
-    _adElapsedTime = Duration.zero;
-    _expectedAdElapsedTime = Duration.zero;
-    _currentAdPauseTime = null;
+      // 重置时间记录
+      _adElapsedTime = Duration.zero;
+      _expectedAdElapsedTime = Duration.zero;
+      _currentAdPauseTime = null;
 
-    // 清除当前广告的视频进度
-    clearVideoProgress(fullscreenAds[_currentAdIndex].id.toString());
+      // 清除当前广告的视频进度
+      clearVideoProgress(fullscreenAds[_currentAdIndex].id.toString());
 
-    if (!_isDisposed) {
-      notifyListeners();
-    }
+      if (!_isDisposed) {
+        notifyListeners();
+      }
 
-    //  强化状态检查：在启动新定时器前再次确认状态
-    if (_isActive && !_isPaused && fullscreenAds.isNotEmpty) {
-      startFullscreenAdTimer(_currentAdIndex);
-    } else {
-      //  如果状态不满足，强制清理所有定时器
-      _fullscreenTimer?.cancel();
-      _fullscreenTimer = null;
-      _debugTimer?.cancel();
-      _debugTimer = null;
+      //  强化状态检查：在启动新定时器前再次确认状态
+      if (_isActive && !_isPaused && fullscreenAds.isNotEmpty) {
+        startFullscreenAdTimer(_currentAdIndex);
+      } else {
+        //  如果状态不满足，强制清理所有定时器
+        _fullscreenTimer?.cancel();
+        _fullscreenTimer = null;
+        _debugTimer?.cancel();
+        _debugTimer = null;
+      }
+    } finally {
+      _advancing = false;
     }
   }
 
@@ -482,7 +524,12 @@ class FullscreenAdProvider extends ChangeNotifier {
     if (_currentAdIndex >= fullscreenAds.length) return null;
 
     //  優化：使用懶加載策略，只為當前廣告創建Widget
-    final currentAd = fullscreenAds[_currentAdIndex];
+    final index = _currentAdIndex;
+    final currentAd = fullscreenAds[index];
+    if (!_isAvailable(currentAd)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => nextAd());
+      return null;
+    }
     final key =
         'fullscreen_ad_${currentAd.id}_${_currentAdIndex}_$_widgetGeneration';
 
@@ -498,6 +545,7 @@ class FullscreenAdProvider extends ChangeNotifier {
       ad: currentAd,
       fileManager: fileManager,
       initialPlaybackPosition: Duration.zero,
+      onMediaFailed: () => reportFailure(currentAd, index),
       onVideoProgressChanged: (adId, position) {
         saveVideoProgress(adId, position);
       },

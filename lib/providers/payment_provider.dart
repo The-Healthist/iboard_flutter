@@ -20,6 +20,62 @@ class PaymentNotifier extends ChangeNotifier {
   final Duration _paymentStatusPollInterval;
   final Duration _paymentStatusTimeout;
   bool _isPaymentStatusQueryInFlight = false;
+  bool _disposed = false;
+  int _session = 0, _buildingRequest = 0, _unitRequest = 0, _pollGeneration = 0;
+  bool _submitting = false;
+  static String _pendingKey(String unit) =>
+      'iboard_pending_payment_v2_${Uri.encodeComponent(unit)}';
+  final _pendingByUnit =
+      <String, ({String orderNo, PaymentMethod method, String unit})>{};
+  ({String orderNo, PaymentMethod method, String unit})? get _pending =>
+      _pendingByUnit[state.selectedUnitId];
+
+  String? get pendingOrderNo => _pending?.orderNo;
+  bool get hasPendingOrder => pendingOrderNo != null;
+
+  Future<void> _restorePending(String unit) async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getStringList(_pendingKey(unit));
+    if (_pendingByUnit.containsKey(unit) || raw == null || raw.length != 2)
+      return;
+    final matches =
+        PaymentMethod.values.where((method) => method.name == raw[1]);
+    if (matches.isNotEmpty) {
+      _pendingByUnit[unit] =
+          (orderNo: raw[0], method: matches.first, unit: unit);
+    }
+  }
+
+  Future<void> _clearPending(String orderNo, String unit) async {
+    if (_pendingByUnit[unit]?.orderNo != orderNo) return;
+    final prefs = await SharedPreferences.getInstance();
+    if (!await prefs.remove(_pendingKey(unit))) return;
+    if (_pendingByUnit[unit]?.orderNo == orderNo) {
+      _pendingByUnit.remove(unit);
+      if (!_disposed && state.selectedUnitId == unit) notifyListeners();
+    }
+  }
+
+  void queryPendingOrder() {
+    final pending = _pending;
+    if (pending == null ||
+        pending.unit != state.selectedUnitId ||
+        _submitting ||
+        _paymentGateway == null ||
+        _paymentStatusTimer != null) return;
+    _updateState(state.copyWith(
+        status: PaymentStatus.processing,
+        isLoading: false,
+        errorMessage: '正在查詢訂單：${pending.orderNo}'));
+    _startNewPaymentStatusPolling(pending.orderNo, pending.method);
+  }
+
+  void detachView() {
+    _session++;
+    _buildingRequest++;
+    _unitRequest++;
+    _stopPaymentStatusPolling();
+  }
 
   PaymentState _state = const PaymentState();
   PaymentState get state => _state;
@@ -125,6 +181,9 @@ class PaymentNotifier extends ChangeNotifier {
 
   /// 3, 選擇大廈並載入單位
   Future<void> selectBuilding(String buildingId) async {
+    final request = ++_buildingRequest;
+    _unitRequest++;
+    bool active() => !_disposed && request == _buildingRequest;
     try {
       _updateState(state.copyWith(
         selectedBuildingId: buildingId,
@@ -136,8 +195,10 @@ class PaymentNotifier extends ChangeNotifier {
       ));
 
       // 載入大廈單位列表
-      final units =
-          await _paymentClient.getBuildingFlatUnits(blgId: buildingId);
+      final units = await _paymentClient
+          .getBuildingFlatUnits(blgId: buildingId)
+          .timeout(const Duration(seconds: 15));
+      if (!active()) return;
 
       final unitInfos = units.map((u) => UnitInfo.fromJson(u)).toList();
 
@@ -150,13 +211,16 @@ class PaymentNotifier extends ChangeNotifier {
 
       // getBuildingTransactionTypes
       try {
-        final config =
-            await _paymentClient.getBuildingTransactionTypes(blgId: buildingId);
+        final config = await _paymentClient
+            .getBuildingTransactionTypes(blgId: buildingId)
+            .timeout(const Duration(seconds: 15));
+        if (!active()) return;
 
         final paymentConfig = PaymentConfig.fromJson(config);
 
         _updateState(state.copyWith(paymentConfig: paymentConfig));
       } catch (e) {
+        if (!active()) return;
         // 如果 API 調用失敗，創建一個空的配置，這樣會顯示支付功能不可用頁面
         final emptyConfig = PaymentConfig(
           buildingId: buildingId,
@@ -166,6 +230,7 @@ class PaymentNotifier extends ChangeNotifier {
         _updateState(state.copyWith(paymentConfig: emptyConfig));
       }
     } catch (e) {
+      if (!active()) return;
       _logger.e(' [PaymentProvider] 選擇大廈失敗: $e');
       _updateState(state.copyWith(
         isLoading: false,
@@ -313,10 +378,17 @@ class PaymentNotifier extends ChangeNotifier {
 
   /// 11, 選擇單位並載入待繳費帳單
   Future<void> selectUnit(String unitId) async {
+    _session++;
+    _stopPaymentStatusPolling();
+    final request = ++_unitRequest;
+    bool active() => !_disposed && request == _unitRequest;
     try {
       // 27, 開始加載账单時設置專門的账单加載狀態
       _updateState(state.copyWith(
         selectedUnitId: unitId,
+        status: PaymentStatus.pending,
+        clearPaymentResponse: true,
+        isLoading: false,
         isLoadingBills: true,
         bills: [],
         selectedBills: [], //清空選中的繳費table
@@ -324,8 +396,11 @@ class PaymentNotifier extends ChangeNotifier {
       ));
 
       // 載入待繳費帳單
-      final bills =
-          await _paymentClient.getBuildingFlatUnitBills(unitId: unitId);
+      final bills = await _paymentClient
+          .getBuildingFlatUnitBills(unitId: unitId)
+          .timeout(const Duration(seconds: 15));
+      await _restorePending(unitId);
+      if (!active()) return;
 
       // 28, 加載完成後更新账单列表和狀態
       final billList = bills.map((b) => PaymentBill.fromJson(b)).toList();
@@ -335,10 +410,11 @@ class PaymentNotifier extends ChangeNotifier {
         bills: billList,
       ));
     } catch (e) {
+      if (!active()) return;
       _logger.e(' [PaymentProvider] 選擇單位失敗: $e');
       _updateState(state.copyWith(
         isLoadingBills: false,
-        errorMessage: '載入账单失敗: $e',
+        errorMessage: '載入賬單失敗: $e',
       ));
     }
   }
@@ -456,7 +532,22 @@ class PaymentNotifier extends ChangeNotifier {
       return;
     }
 
+    if (_submitting || state.status == PaymentStatus.processing) return;
+    _submitting = true;
+    final session = _session;
+    final unit = state.selectedUnitId!;
+    bool active() =>
+        !_disposed && session == _session && state.selectedUnitId == unit;
+    String? submittedOrder;
     try {
+      await _restorePending(unit);
+      if (!active()) return;
+      final pending = _pendingByUnit[unit];
+      if (pending != null) {
+        _updateState(
+            state.copyWith(errorMessage: '請先查詢上一筆訂單：${pending.orderNo}'));
+        return;
+      }
       // 清除之前的轮询
       _stopPaymentStatusPolling();
 
@@ -469,6 +560,18 @@ class PaymentNotifier extends ChangeNotifier {
 
       // 生成新的訂單號
       final orderNo = _generateOrderNo();
+      final prefs = await SharedPreferences.getInstance();
+      if (!active()) return;
+      final saved = await prefs
+          .setStringList(_pendingKey(unit), [orderNo, paymentMethod.name]);
+      if (!saved) throw StateError('無法保存訂單編號');
+      _pendingByUnit[unit] =
+          (orderNo: orderNo, method: paymentMethod, unit: unit);
+      if (!active()) {
+        await _clearPending(orderNo, unit);
+        return;
+      }
+      submittedOrder = orderNo;
 
       // 38, 計算總金額（使用新公式：總金額 = 賬單金額 ÷ (1 - 費率)）
       final billAmount =
@@ -487,30 +590,37 @@ class PaymentNotifier extends ChangeNotifier {
       Map<String, dynamic> responseData;
 
       if (paymentMethod == PaymentMethod.wechat) {
-        responseData = await _paymentGateway!.createWechatPayment(
-          orderNo: orderNo,
-          amount: totalAmount,
-          subject: subject,
-          body: body,
-        );
+        responseData = await _paymentGateway!
+            .createWechatPayment(
+              orderNo: orderNo,
+              amount: totalAmount,
+              subject: subject,
+              body: body,
+            )
+            .timeout(const Duration(seconds: 30));
       } else if (paymentMethod == PaymentMethod.alipay) {
-        responseData = await _paymentGateway!.createAlipayPayment(
-          orderNo: orderNo,
-          amount: totalAmount,
-          subject: subject,
-          body: body,
-        );
+        responseData = await _paymentGateway!
+            .createAlipayPayment(
+              orderNo: orderNo,
+              amount: totalAmount,
+              subject: subject,
+              body: body,
+            )
+            .timeout(const Duration(seconds: 30));
       } else if (paymentMethod == PaymentMethod.unionpay) {
-        responseData = await _paymentGateway!.createUnionpayPayment(
-          orderNo: orderNo,
-          amount: totalAmount,
-          subject: subject,
-          body: body,
-        );
+        responseData = await _paymentGateway!
+            .createUnionpayPayment(
+              orderNo: orderNo,
+              amount: totalAmount,
+              subject: subject,
+              body: body,
+            )
+            .timeout(const Duration(seconds: 30));
       } else {
         throw Exception('不支持的支付方式: $paymentMethod');
       }
 
+      if (!active()) return;
       final thirdPartyResponse =
           ThirdPartyPaymentResponse.fromJson(responseData);
 
@@ -536,12 +646,16 @@ class PaymentNotifier extends ChangeNotifier {
       // 開始輪詢支付狀態
       _startNewPaymentStatusPolling(orderNo, paymentMethod);
     } catch (e) {
-      _logger.e(' [PaymentProvider] 創建支付失敗: $e');
+      if (!active()) return;
+      _logger.w('Payment creation response unavailable', error: e);
       _updateState(state.copyWith(
         status: PaymentStatus.failed,
         isLoading: false,
-        errorMessage: '創建支付失敗: $e',
+        errorMessage:
+            submittedOrder == null ? '無法送出付款' : '付款結果待確認，請查詢訂單：$submittedOrder',
       ));
+    } finally {
+      _submitting = false;
     }
   }
 
@@ -568,9 +682,12 @@ class PaymentNotifier extends ChangeNotifier {
         return;
     }
 
+    final unit = state.selectedUnitId;
+    if (unit == null) return;
     _paymentStatusTimer?.cancel();
     _paymentStatusTimeoutTimer?.cancel();
     _isPaymentStatusQueryInFlight = false;
+    final generation = ++_pollGeneration;
     _paymentStatusTimer = Timer.periodic(
       _paymentStatusPollInterval,
       (timer) async {
@@ -583,10 +700,13 @@ class PaymentNotifier extends ChangeNotifier {
         }
         _isPaymentStatusQueryInFlight = true;
         try {
-          final responseData = await _paymentGateway!.queryPaymentStatus(
-            orderNo: orderNo,
-            paymentMethod: paymentMethodStr, // 46, 傳遞支付方式參數
-          );
+          final responseData = await _paymentGateway!
+              .queryPaymentStatus(
+                orderNo: orderNo,
+                paymentMethod: paymentMethodStr,
+              )
+              .timeout(const Duration(seconds: 15));
+          if (_disposed || generation != _pollGeneration) return;
 
           final thirdPartyResponse =
               ThirdPartyPaymentResponse.fromJson(responseData);
@@ -602,6 +722,7 @@ class PaymentNotifier extends ChangeNotifier {
             _stopPaymentStatusPolling();
             // 保存支付記錄
             await _savePaymentRecord(paymentResponse);
+            await _clearPending(orderNo, unit);
           } else if (thirdPartyResponse.isFailed) {
             final paymentResponse = thirdPartyResponse.toPaymentResponse();
             _updateState(state.copyWith(
@@ -610,6 +731,7 @@ class PaymentNotifier extends ChangeNotifier {
               errorMessage: '支付失敗：${thirdPartyResponse.errMsg}',
             ));
             _stopPaymentStatusPolling();
+            await _clearPending(orderNo, unit);
             _logger.e(' [PaymentNotifier] 支付失敗: ${thirdPartyResponse.errMsg}');
           } else if (!thirdPartyResponse.isProcessing) {
             final paymentResponse = thirdPartyResponse.toPaymentResponse();
@@ -623,7 +745,8 @@ class PaymentNotifier extends ChangeNotifier {
         } catch (e) {
           _logger.e(' [PaymentNotifier] 查詢支付狀態失敗: $e');
         } finally {
-          _isPaymentStatusQueryInFlight = false;
+          if (generation == _pollGeneration)
+            _isPaymentStatusQueryInFlight = false;
         }
       },
     );
@@ -634,7 +757,7 @@ class PaymentNotifier extends ChangeNotifier {
       if (state.status == PaymentStatus.processing) {
         _updateState(state.copyWith(
           status: PaymentStatus.failed,
-          errorMessage: '支付超時，請重新嘗試',
+          errorMessage: '付款結果待確認，請查詢訂單：$orderNo',
         ));
       }
     });
@@ -642,6 +765,7 @@ class PaymentNotifier extends ChangeNotifier {
 
   /// 9, 停止輪詢支付狀態
   void _stopPaymentStatusPolling() {
+    _pollGeneration++;
     _paymentStatusTimer?.cancel();
     _paymentStatusTimer = null;
     _paymentStatusTimeoutTimer?.cancel();
@@ -651,6 +775,7 @@ class PaymentNotifier extends ChangeNotifier {
 
   /// 12, 取消支付
   void cancelPayment() {
+    _session++;
     _stopPaymentStatusPolling();
     // 37, 取消支付時只清除支付相關狀態，保留選擇器數據（大廈、單位、賬單等）
     // 這樣二維碼會消失，但用戶可以繼續選擇其他支付方式
@@ -665,7 +790,7 @@ class PaymentNotifier extends ChangeNotifier {
 
   /// 13, 重置支付狀態（完全重置，慎用）
   void resetPayment() {
-    _stopPaymentStatusPolling();
+    detachView();
     _state = const PaymentState();
     notifyListeners();
   }
@@ -732,6 +857,7 @@ class PaymentNotifier extends ChangeNotifier {
 
   /// 18, 更新狀態並通知監聽器
   void _updateState(PaymentState newState) {
+    if (_disposed) return;
     _state = newState;
     notifyListeners();
   }
@@ -754,7 +880,10 @@ class PaymentNotifier extends ChangeNotifier {
 
   @override
   void dispose() {
-    _stopPaymentStatusPolling();
+    _disposed = true;
+    detachView();
+    // 清理网关引用
+    _paymentGateway = null;
     super.dispose();
   }
 }

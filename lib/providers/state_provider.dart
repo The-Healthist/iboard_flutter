@@ -361,6 +361,10 @@ class CarouselStateProvider extends ChangeNotifier {
       return;
     }
 
+    if (_fullscreenAdProvider?.hasPlayableAds == false) {
+      _startDefaultStateTimer();
+      return;
+    }
     if (_currentState.canTransitionTo(AppState.fullscreenAd)) {
       //  修复：设置状态切换标志，防止竞争条件
       _isStateTransitioning = true;

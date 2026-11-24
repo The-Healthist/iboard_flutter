@@ -761,6 +761,18 @@ class TimeSettingsPageState extends State<TimeSettingsPage> {
                         : Colors.orange.shade600),
               ],
 
+              if (updateProvider.isDownloading) ...[
+                const SizedBox(height: 12),
+                LinearProgressIndicator(value: updateProvider.progress),
+                _buildInfoRow('已下載', updateProvider.downloadProgressText),
+                TextButton(
+                    onPressed: updateProvider.cancelDownload,
+                    child: const Text('暫停下載')),
+              ] else if (updateProvider.canDownload)
+                OutlinedButton(
+                    onPressed: updateProvider.downloadApk,
+                    child: const Text('下載／重試')),
+
               // 更新描述
               if (updateProvider.updateDescription != null) ...[
                 const SizedBox(height: 12),
@@ -807,7 +819,9 @@ class TimeSettingsPageState extends State<TimeSettingsPage> {
                       ],
                     ),
                   ),
-                ] else if (!updateProvider.hasUpdate) ...[
+                ] else if (!updateProvider.hasUpdate &&
+                    updateProvider.error == null &&
+                    !updateProvider.isCheckingUpdate) ...[
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(12),

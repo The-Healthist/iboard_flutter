@@ -97,6 +97,7 @@ class TopAdCarouselProvider extends ChangeNotifier {
 
     // 讀取監控配置，決定是否添加實時監控
     final prefs = await SharedPreferences.getInstance();
+    if (!_mounted) return;
     final savedLayout = prefs.getString('monitor_layout_type');
     final savedChannels = prefs.getStringList('monitor_selected_channels');
     final layoutType = MonitorLayoutType.fromString(savedLayout ?? 'grid4');
@@ -114,6 +115,12 @@ class TopAdCarouselProvider extends ChangeNotifier {
 
     // 强制更新 Widget，确保轮播列表变化时立即生效
     _smartUpdateWidgets();
+    if (!_isTopCarouselPaused &&
+        _topAds.length > 1 &&
+        _topTimer?.isActive != true) {
+      startTopAdTimer(
+          _topCarouselController.currentIndex.clamp(0, _topAds.length - 1));
+    }
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (hasListeners) {
@@ -151,10 +158,6 @@ class TopAdCarouselProvider extends ChangeNotifier {
 
   ///3，初始化頂部輪播
   Future<void> initializeTopWidgets(List<AdModel> topAds) async {
-    if (topAds.isEmpty) {
-      return;
-    }
-
     await updateCarouselList(topAds);
 
     if (_widgetCache.isEmpty) {
@@ -169,6 +172,10 @@ class TopAdCarouselProvider extends ChangeNotifier {
   ///3a，智能更新Widget（避免重建正在播放的Widget）
   void _smartUpdateWidgets() {
     if (topAds.isEmpty) {
+      _topTimer?.cancel();
+      _widgetCache.clear();
+      _fileManagerCache.clear();
+      _topCarouselController.smartUpdateCarousel({}, []);
       return;
     }
 
@@ -179,7 +186,7 @@ class TopAdCarouselProvider extends ChangeNotifier {
 
     for (int i = 0; i < topAds.length; i++) {
       final ad = topAds[i];
-      final key = 'top_ad_${ad.id}';
+      final key = 'top_ad_${ad.id}_${ad.file.md5}_${ad.file.url}';
       usedKeys.add(key);
       orderedKeys.add(key);
 
@@ -207,7 +214,7 @@ class TopAdCarouselProvider extends ChangeNotifier {
 
   ///3b，創建緩存的廣告Widget
   Widget _createCachedAdWidget(AdModel ad) {
-    final key = 'top_ad_${ad.id}';
+    final key = 'top_ad_${ad.id}_${ad.file.md5}_${ad.file.url}';
 
     // 檢查是否為實時監控
     if (LiveMonitorAdModel.isLiveMonitor(ad)) {
@@ -230,15 +237,39 @@ class TopAdCarouselProvider extends ChangeNotifier {
       _fileManagerCache[key] = FileManager();
     }
     final fileManager = _fileManagerCache[key]!;
-    fileManager.getFile(ad.file);
 
     return SizedBox.expand(
       child: TopAdWidget(
         key: ValueKey(key),
         ad: ad,
         fileManager: fileManager,
+        onMediaFailed: () => _skipFailed(ad),
       ),
     );
+  }
+
+  final _failedUntil = <String, DateTime>{};
+  String _identity(AdModel ad) => '${ad.id}:${ad.file.md5}:${ad.file.url}';
+
+  void _skipFailed(AdModel ad) {
+    final index = _topCarouselController.currentIndex;
+    if (!_mounted ||
+        _isTopCarouselPaused ||
+        index < 0 ||
+        index >= topAds.length ||
+        _identity(topAds[index]) != _identity(ad)) return;
+    final now = DateTime.now();
+    _failedUntil.removeWhere((_, until) => !until.isAfter(now));
+    _failedUntil[_identity(ad)] = now.add(const Duration(minutes: 2));
+    for (var step = 1; step < topAds.length; step++) {
+      final next = (index + step) % topAds.length;
+      if (!_failedUntil.containsKey(_identity(topAds[next]))) {
+        _topTimer?.cancel();
+        _topCarouselController.jumpToIndex(next);
+        return;
+      }
+    }
+    // Remain on the static fallback until the next scheduled refresh/rotation.
   }
 
   ///4，啟動頂部廣告計時器
@@ -285,7 +316,17 @@ class TopAdCarouselProvider extends ChangeNotifier {
 
         // 如果有多个广告，切换到下一个；如果只有一个，重新开始
         if (_topCarouselController.widgetCount > 1) {
-          _topCarouselController.playNext();
+          final now = DateTime.now();
+          _failedUntil.removeWhere((_, until) => !until.isAfter(now));
+          final index = _topCarouselController.currentIndex;
+          for (var step = 1; step < topAds.length; step++) {
+            final next = (index + step) % topAds.length;
+            if (!_failedUntil.containsKey(_identity(topAds[next]))) {
+              _topCarouselController.jumpToIndex(next);
+              return;
+            }
+          }
+          startTopAdTimer(index);
         } else {
           // 单个广告循环，重新开始计时
           startTopAdTimer(currentIndex);
@@ -541,7 +582,7 @@ class TopAdCarouselProvider extends ChangeNotifier {
 
       if (isLiveMonitor && i == newIndex) {
         // 只處理當前切換到的實時監控
-        final key = 'top_ad_${ad.id}';
+        final key = 'top_ad_${ad.id}_${ad.file.md5}_${ad.file.url}';
         final liveMonitorKey = _liveMonitorKeys[key];
 
         if (liveMonitorKey != null && liveMonitorKey.currentState != null) {

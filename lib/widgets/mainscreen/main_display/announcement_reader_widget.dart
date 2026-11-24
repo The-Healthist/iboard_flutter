@@ -26,6 +26,7 @@ class AnnouncementReaderWidget extends StatefulWidget {
 
   // 新增：PDF多頁完成回調
   final VoidCallback? onPdfCompleted;
+  final VoidCallback? onMediaFailed;
 
   // 新增：PDF多頁開始回調（用於延長停留時間）
   final Function(int totalPages)? onPdfPaginationStart;
@@ -41,6 +42,7 @@ class AnnouncementReaderWidget extends StatefulWidget {
     this.onVideoProgressChanged,
     this.initialPlaybackPosition,
     this.onPdfCompleted,
+    this.onMediaFailed,
     this.onPdfPaginationStart,
   });
 
@@ -51,7 +53,6 @@ class AnnouncementReaderWidget extends StatefulWidget {
 
 class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
   VideoPlayerController? _videoController;
-  PDFViewController? _pdfController;
   bool _isLoading = true;
   String? _localFilePath;
   String? _error;
@@ -60,7 +61,11 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
   // PDF 控制相關
   int _totalPages = 0;
   int _currentPage = 0;
-  List<String> _pdfPageImagePaths = const [];
+  String? _pdfPageImagePath;
+  int _loadGeneration = 0;
+  bool _pageChanging = false;
+  bool _failedWhileVisible = false;
+  Timer? _manualPdfDeadline;
   bool _isRenderingPdfImages = false;
   bool _isPdfImageLoadStarted = false;
   Timer? _pdfPageTimer;
@@ -89,67 +94,100 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
       widget.visibleCarouselIndexListenable
           ?.addListener(_onVisibleIndexChanged);
     }
+    if (oldWidget.announcement.file.md5 != widget.announcement.file.md5 ||
+        oldWidget.announcement.file.url != widget.announcement.file.url) {
+      _videoController?.removeListener(_onVideoProgressChanged);
+      _videoController?.dispose();
+      _videoController = null;
+      unawaited(_loadFile());
+      return;
+    }
     _startPdfImageLoadIfReady();
   }
 
   Future<void> _loadFile() async {
     if (!mounted) return; // Added mounted check
+    final generation = ++_loadGeneration;
+    _stopPdfAutoPlay();
+    _manualPdfDeadline?.cancel();
     setState(() {
+      _localFilePath = null;
       _isLoading = true;
       _error = null;
-      _pdfPageImagePaths = const [];
+      _failedWhileVisible = false;
+      _pdfPageImagePath = null;
       _totalPages = 0;
       _currentPage = 0;
       _isRenderingPdfImages = false;
       _isPdfImageLoadStarted = false;
     });
 
-    if (widget.announcement.file.localFilePath != null &&
-        await File(widget.announcement.file.localFilePath!).exists()) {
-      _localFilePath = widget.announcement.file.localFilePath;
-    } else {
-      final File? downloadedFile =
-          await widget.fileManager.getFile(widget.announcement.file);
-      if (!mounted) return;
-
-      if (downloadedFile != null) {
-        _localFilePath = downloadedFile.path;
-      } else {
-        _error = 'Failed to load file.';
-      }
+    final file = await widget.fileManager
+        .getFile(widget.announcement.file)
+        .timeout(const Duration(seconds: 20), onTimeout: () => null);
+    if (!mounted || generation != _loadGeneration) return;
+    _localFilePath = file?.path;
+    if (file == null) {
+      _mediaFailed('無法載入通告文件');
+      return;
     }
-
-    if (!mounted) return; // Added mounted check
-
-    if (_localFilePath != null) {
-      final mimeType = widget.announcement.file.mimeType.toLowerCase();
-      if (mimeType == 'video/mp4') {
-        _initializeVideoPlayer();
-      } else {
-        if (mimeType == 'application/pdf' && widget.isInCarouselMode) {
-          setState(() {
-            _isLoading = false;
-          });
-          _startPdfImageLoadIfReady();
-          return;
-        }
-        if (mounted) {
-          setState(() {
-            _isLoading = false;
-          });
-        }
-      }
+    final mime = widget.announcement.file.mimeType.toLowerCase();
+    if (mime == 'video/mp4') {
+      if (_isCurrentCarouselPage) _initializeVideoPlayer();
     } else {
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-        });
+      setState(() => _isLoading = false);
+      if (mime == 'application/pdf') {
+        if (widget.isInCarouselMode) {
+          _startPdfImageLoadIfReady();
+        } else {
+          _manualPdfDeadline = Timer(const Duration(seconds: 15), () {
+            if (mounted && generation == _loadGeneration)
+              _mediaFailed('PDF 載入逾時');
+          });
+        }
       }
     }
   }
 
+  void _mediaFailed(String message) {
+    if (!mounted || _error != null) return;
+    _stopPdfAutoPlay();
+    _manualPdfDeadline?.cancel();
+    setState(() {
+      _error = message;
+      _isLoading = false;
+      _isRenderingPdfImages = false;
+    });
+    _skipFailedMedia();
+  }
+
+  void _skipFailedMedia() {
+    if (!widget.isInCarouselMode ||
+        !_isCurrentCarouselPage ||
+        _failedWhileVisible) return;
+    _failedWhileVisible = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _isCurrentCarouselPage && _error != null)
+        widget.onMediaFailed?.call();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
   void _onVisibleIndexChanged() {
+    if (!_isCurrentCarouselPage) {
+      _pauseVideo();
+      return;
+    }
+    if (_error != null) {
+      _skipFailedMedia();
+      return;
+    }
     _startPdfImageLoadIfReady();
+    if (_localFilePath != null &&
+        _videoController == null &&
+        widget.announcement.file.mimeType.toLowerCase() == 'video/mp4') {
+      _initializeVideoPlayer();
+    }
   }
 
   bool get _isCurrentCarouselPage {
@@ -167,6 +205,7 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
     if (!mounted ||
         !widget.isInCarouselMode ||
         _localFilePath == null ||
+        widget.announcement.file.mimeType.toLowerCase() != 'application/pdf' ||
         _isPdfImageLoadStarted ||
         !_isCurrentCarouselPage) {
       return;
@@ -187,7 +226,10 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
         VideoPlayerController.file(File(_localFilePath!));
     _videoController = newVideoController;
 
-    newVideoController.initialize().then((_) {
+    newVideoController
+        .initialize()
+        .timeout(const Duration(seconds: 8))
+        .then((_) {
       if (!mounted || _videoController != newVideoController) {
         newVideoController.dispose();
         return;
@@ -206,49 +248,51 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
           _isLoading = false;
         });
       }
-    }).catchError((error) {
-      if (mounted) {
-        setState(() {
-          _error = 'Video initialization failed: $error';
-          _isLoading = false;
-        });
+    }).catchError((Object error) {
+      if (mounted && identical(_videoController, newVideoController)) {
+        _videoController = null;
+        unawaited(newVideoController.dispose().catchError((Object _) {}));
+        _mediaFailed('無法播放通告影片');
       }
     });
   }
 
   Future<void> _loadPdfPageImagesForCarousel() async {
     if (_localFilePath == null || !mounted) return;
+    setState(() => _isRenderingPdfImages = true);
+    await _showPdfPage(0);
+    if (mounted && _error == null && _totalPages > 1) _startPdfAutoPlay();
+  }
 
-    setState(() {
-      _isRenderingPdfImages = true;
-    });
-
+  Future<void> _showPdfPage(int index) async {
+    final generation = _loadGeneration;
+    final pdf = File(_localFilePath!);
+    final key = _pdfCacheKey;
     try {
-      final result = await PdfPageCacheManager.instance.getPageImages(
-        pdfFile: File(_localFilePath!),
-        cacheKey: _pdfCacheKey,
-      );
-
-      if (!mounted) return;
-
-      setState(() {
-        _pdfPageImagePaths = result.pagePaths;
-        _totalPages = result.pagePaths.length;
-        _currentPage = 0;
-        _isRenderingPdfImages = false;
-        _isLoading = false;
-      });
-
-      if (_totalPages > 1) {
-        _startPdfAutoPlay();
+      final result = await PdfPageCacheManager.instance
+          .page(pdf, key, index)
+          .timeout(const Duration(seconds: 8));
+      if (!mounted ||
+          generation != _loadGeneration ||
+          !_isCurrentCarouselPage) {
+        if (mounted && generation == _loadGeneration)
+          _isPdfImageLoadStarted = false;
+        return;
       }
-    } catch (error) {
-      if (!mounted) return;
       setState(() {
+        _pdfPageImagePath = result.path;
+        _totalPages = result.count;
+        _currentPage = index;
         _isRenderingPdfImages = false;
         _isLoading = false;
-        _error = 'Could not prepare PDF preview.';
       });
+      if (index + 1 < result.count) {
+        unawaited(PdfPageCacheManager.instance
+            .page(pdf, key, index + 1, prefetch: true)
+            .then<void>((_) {}, onError: (Object _) {}));
+      }
+    } catch (_) {
+      if (mounted && generation == _loadGeneration) _mediaFailed('無法載入 PDF 頁面');
     }
   }
 
@@ -276,6 +320,7 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
 
   @override
   void dispose() {
+    _manualPdfDeadline?.cancel();
     // 清理視頻控制器
     _videoController?.removeListener(_onVideoProgressChanged);
     _videoController?.dispose();
@@ -285,7 +330,6 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
     _stopPdfAutoPlay();
     widget.visibleCarouselIndexListenable
         ?.removeListener(_onVisibleIndexChanged);
-    _pdfController = null;
 
     super.dispose();
   }
@@ -294,7 +338,8 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
   Widget build(BuildContext context) {
     final carouselStateProvider = context.watch<CarouselStateProvider>();
     final isMediaPaused =
-        carouselStateProvider.isMediaPausedForArea(AreaType.middleNotice);
+        carouselStateProvider.isMediaPausedForArea(AreaType.middleNotice) ||
+            !_isCurrentCarouselPage;
 
     // 視頻控制
     if (_videoController != null && _videoController!.value.isInitialized) {
@@ -322,11 +367,11 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
     }
 
     if (_isLoading) {
-      return const Center(child: CircularProgressIndicator());
+      return _withHome(const Center(child: CircularProgressIndicator()));
     }
 
     if (_error != null) {
-      return Center(
+      return _withHome(Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
@@ -335,10 +380,10 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
             Text(_error!,
                 style: const TextStyle(color: Colors.red, fontSize: 18)),
             const SizedBox(height: 16),
-            ElevatedButton(onPressed: _loadFile, child: const Text('Retry'))
+            ElevatedButton(onPressed: _loadFile, child: const Text('重試'))
           ],
         ),
-      );
+      ));
     }
 
     final mimeType = widget.announcement.file.mimeType.toLowerCase();
@@ -387,9 +432,6 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
             autoSpacing: false,
             pageFling: true, // 啟用頁面彈性滑動
             pageSnap: true, // 啟用頁面對齊
-            onViewCreated: (PDFViewController vc) {
-              _pdfController = vc;
-            },
             onRender: _onPdfRender,
             onPageChanged: (int? page, int? total) {
               if (page != null) {
@@ -405,7 +447,8 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
             onError: (error) {
               if (mounted) {
                 setState(() {
-                  _error = 'Could not display PDF.';
+                  _manualPdfDeadline?.cancel();
+                  _error = '無法顯示 PDF';
                 });
               }
             },
@@ -437,11 +480,18 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
       contentWidget = InteractiveViewer(
         child: Image.file(
           File(_localFilePath!),
+          cacheWidth: (MediaQuery.sizeOf(context).width *
+                  MediaQuery.devicePixelRatioOf(context))
+              .round()
+              .clamp(1, 1600),
           fit: BoxFit.cover,
           width: double.infinity,
           height: double.infinity,
           errorBuilder: (context, error, stackTrace) {
-            return const Center(child: Text('Could not display image.'));
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) _mediaFailed('無法顯示圖片');
+            });
+            return const Center(child: Text('無法顯示圖片'));
           },
         ),
       );
@@ -549,6 +599,22 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
       ),
     );
   }
+
+  Widget _withHome(Widget child) => Stack(
+        fit: StackFit.expand,
+        children: [
+          child,
+          if (widget.onHomeButtonPressed != null)
+            Positioned(
+                top: 12,
+                right: 12,
+                child: IconButton.filled(
+                  tooltip: '首頁',
+                  icon: const Icon(Icons.home),
+                  onPressed: widget.onHomeButtonPressed,
+                ))
+        ],
+      );
 
   /// 暫停視頻播放
   void _pauseVideo() {
@@ -674,6 +740,8 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
 
   ///18, PDF渲染完成回調
   void _onPdfRender(int? pages) {
+    _manualPdfDeadline?.cancel();
+    if (!mounted) return;
     // debugPrint(
     //     '[AnnouncementReader]  PDF渲染完成回调，页数: $pages，轮播模式: ${widget.isInCarouselMode}');
 
@@ -698,7 +766,7 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
   }
 
   Widget _buildPdfImageCarouselView() {
-    if (_isRenderingPdfImages || _pdfPageImagePaths.isEmpty) {
+    if (_isRenderingPdfImages || _pdfPageImagePath == null) {
       if (_isCurrentCarouselPage) {
         return const Center(child: CircularProgressIndicator());
       }
@@ -707,8 +775,7 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
       );
     }
 
-    final String pagePath = _pdfPageImagePaths[
-        _currentPage.clamp(0, _pdfPageImagePaths.length - 1)];
+    final pagePath = _pdfPageImagePath!;
 
     return Stack(
       children: [
@@ -814,22 +881,13 @@ class AnnouncementReaderWidgetState extends State<AnnouncementReaderWidget> {
       // 如果PDF分頁被暂停，跳过这次执行
       if (_isPdfPaginationPaused) return;
 
+      if (!_isCurrentCarouselPage || _pageChanging) return;
       if (_currentPage < _totalPages - 1) {
-        // 切換到下一頁
-        final nextPage = _currentPage + 1;
-
-        if (_pdfPageImagePaths.isNotEmpty) {
-          setState(() {
-            _currentPage = nextPage;
-          });
-        } else {
-          final success = await _pdfController?.setPage(nextPage);
-
-          if (success == true) {
-            setState(() {
-              _currentPage = nextPage;
-            });
-          }
+        _pageChanging = true;
+        try {
+          await _showPdfPage(_currentPage + 1);
+        } finally {
+          _pageChanging = false;
         }
       } else {
         // 已到最後一頁，通知外部可以切換通告了
