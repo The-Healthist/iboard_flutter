@@ -53,7 +53,7 @@ void main() {
 
       expect(find.byType(Image), findsOneWidget);
       expect(find.text('選擇樓層'), findsNothing);
-      expect(find.text('支付功能暫未開通'), findsNothing);
+      expect(find.text('貴大廈尚未申請電子支付服務'), findsNothing);
     });
 
     testWidgets('shows selectors and unavailable notice when units exist',
@@ -76,8 +76,9 @@ void main() {
 
       expect(find.text('選擇樓層'), findsOneWidget);
       expect(find.text('選擇單位'), findsOneWidget);
-      expect(find.text('支付功能暫未開通'), findsOneWidget);
+      expect(find.text('貴大廈尚未申請電子支付服務'), findsOneWidget);
       expect(find.text('Payment Feature Not Available'), findsOneWidget);
+      expect(find.text('該大廈尚未開通微信/支付寶支付功能'), findsNothing);
     });
 
     testWidgets('fires idle timeout using injected duration', (tester) async {

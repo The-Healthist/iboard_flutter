@@ -438,7 +438,8 @@ class _PaymentWidgetState extends State<PaymentWidget> {
           ),
           const SizedBox(height: 16),
           Text(
-            '支付功能暫未開通',
+            '貴大廈尚未申請電子支付服務',
+            textAlign: TextAlign.center,
             style: TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.bold,
@@ -452,15 +453,6 @@ class _PaymentWidgetState extends State<PaymentWidget> {
               fontSize: 14,
               color: Colors.orange.shade700,
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            '該大廈尚未開通微信/支付寶支付功能',
-            style: TextStyle(
-              fontSize: 12,
-              color: Colors.orange.shade600,
-            ),
-            textAlign: TextAlign.center,
           ),
         ],
       ),
@@ -1612,14 +1604,6 @@ class _PaymentWidgetState extends State<PaymentWidget> {
                               fontSize: 12,
                               color: Color(0xFF757575),
                               fontWeight: FontWeight.normal,
-                            ),
-                          ),
-                          SizedBox(height: 8),
-                          Text(
-                            '該大廈尚未開通微信/支付寶支付功能',
-                            style: TextStyle(
-                              fontSize: 14,
-                              color: Colors.grey,
                             ),
                           ),
                         ],
