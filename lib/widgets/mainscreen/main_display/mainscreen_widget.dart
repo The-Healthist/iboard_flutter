@@ -29,8 +29,6 @@ class MainScreenWidgetState extends State<MainScreenWidget> {
   String? _selectedBlock;
   String? _selectedBuilding;
   String? _selectedFloor;
-  // 是否显示查询结果
-  bool _showArrearResults = false;
   // 当前功能选项: 通告列表、欠費查詢、電子繳費等
   String _selectedFunction = '通告列表';
 
@@ -212,16 +210,11 @@ class MainScreenWidgetState extends State<MainScreenWidget> {
                       // 费用类型切换按钮
                       _buildFeeTypeSelector(arrearProvider),
 
-                      const SizedBox(height: 16),
-
-                      // 查詢按鈕
-                      _buildArrearQueryButton(arrearProvider),
-
-                      const SizedBox(height: 16),
-
-                      // 查詢結果
-                      if (_showArrearResults)
+                      // 選好樓層和單位後直接顯示查詢結果
+                      if (_hasValidArrearSelection(arrearProvider)) ...[
+                        const SizedBox(height: 16),
                         _buildArrearResultsContainer(arrearProvider),
+                      ],
                     ],
                   ),
                 ),
@@ -291,7 +284,6 @@ class MainScreenWidgetState extends State<MainScreenWidget> {
                     _selectedBlock = block;
                     _selectedBuilding = null; // 重置樓層選擇
                     _selectedFloor = null; // 重置單位選擇
-                    _showArrearResults = false; // 重置查詢結果
                     // 设置樓座
                     provider.setSelectedBlock(block);
                   });
@@ -379,7 +371,6 @@ class MainScreenWidgetState extends State<MainScreenWidget> {
                     setState(() {
                       _selectedBuilding = building;
                       _selectedFloor = null; // 重置單位選擇
-                      _showArrearResults = false; // 重置查詢結果
                       // 设置樓层（不是buildingId）
                       provider.setSelectedFloor(building);
                     });
@@ -473,7 +464,6 @@ class MainScreenWidgetState extends State<MainScreenWidget> {
                   onTap: () {
                     setState(() {
                       _selectedFloor = floor;
-                      _showArrearResults = false; // 重置查詢結果
                       // 设置單位
                       provider.setSelectedUnit(floor);
                       _logger.i('🔍 [MainScreenWidget] 選擇單位: "$floor"');
@@ -516,135 +506,21 @@ class MainScreenWidgetState extends State<MainScreenWidget> {
     );
   }
 
-  ///9, 構建查詢按鈕
-  Widget _buildArrearQueryButton(ArrearProvider provider) {
-    // 判斷當前是否可以查詢
-    final bool hasValidSelection = _hasValidArrearSelection(provider);
-    final bool hasDataForSelection =
-        hasValidSelection && provider.hasDataForCurrentSelection;
-
-    return SizedBox(
-      width: double.infinity,
-      child: ElevatedButton(
-        onPressed: () {
-          if (hasDataForSelection) {
-            _handleArrearQuery();
-          }
-        },
-        style: ElevatedButton.styleFrom(
-          backgroundColor: hasDataForSelection
-              ? Theme.of(context).primaryColor
-              : Theme.of(context).colorScheme.primary.withOpacity(0.12),
-          foregroundColor: hasDataForSelection ? Colors.white : Colors.black87,
-          padding: const EdgeInsets.symmetric(vertical: 8), // 保持原有 padding
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(8),
-          ),
-          elevation: hasDataForSelection ? 2 : 0,
-        ),
-        child: Column(
-          children: [
-            Text(
-              // 無效選擇時強制提示先選擇樓層和單元
-              (!hasValidSelection)
-                  ? _getInvalidSelectionText(provider)
-                  : _getQueryButtonText(provider),
-              style: const TextStyle(
-                fontSize: 14, // 保持原有文字大小
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            const SizedBox(height: 1),
-            Text(
-              // 根據狀態顯示不同的英文提示
-              (!hasValidSelection)
-                  ? _getInvalidSelectionEnglishText(provider)
-                  : 'Query Payment Records',
-              style: const TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.normal,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  ///9.0, 检查欠费查询选择是否有效
+  ///9, 檢查欠費查詢選擇是否有效
   bool _hasValidArrearSelection(ArrearProvider provider) {
-    // 如果有多个樓座，必须选择樓座
-    if (provider.blocks.length > 1 && _selectedBlock == null) {
+    if (provider.shouldShowBlockSelector &&
+        (_selectedBlock == null || _selectedBlock != provider.selectedBlock)) {
       return false;
     }
 
-    // 必须选择樓层和單位
-    return _selectedBuilding != null && _selectedFloor != null;
+    return _selectedBuilding != null &&
+        _selectedFloor != null &&
+        _selectedBuilding == provider.selectedFloor &&
+        _selectedFloor == provider.selectedUnit;
   }
 
-  ///9.1, 获取无效选择的提示文本
-  String _getInvalidSelectionText(ArrearProvider provider) {
-    if (provider.blocks.length > 1 && _selectedBlock == null) {
-      return '請先選擇樓座';
-    }
-    if (_selectedBuilding == null) {
-      return '請先選擇樓層';
-    }
-    if (_selectedFloor == null) {
-      return '請先選擇單位';
-    }
-    return '請先選擇樓層和單位';
-  }
-
-  ///9.2, 获取无效选择的英文提示文本
-  String _getInvalidSelectionEnglishText(ArrearProvider provider) {
-    if (provider.blocks.length > 1 && _selectedBlock == null) {
-      return 'Please Select Block';
-    }
-    if (_selectedBuilding == null) {
-      return 'Please Select Floor';
-    }
-    if (_selectedFloor == null) {
-      return 'Please Select Unit';
-    }
-    return 'Please Select Floor and Unit';
-  }
-
-  ///9.1, 檢查當前選擇是否有數據（委託 provider）
-  bool _hasDataForSelectedFeeType(ArrearProvider provider) {
-    return provider.hasDataForCurrentSelection;
-  }
-
-  ///9.2, 获取查询按钮文本
-  String _getQueryButtonText(ArrearProvider provider) {
-    if (_selectedBuilding == null || _selectedFloor == null) {
-      return '請選擇樓層和單位';
-    }
-    // 針對當前選擇
-    if (!provider.hasDataForCurrentSelection) {
-      return provider.selectedFeeType == FeeType.management
-          ? '暫無管理費用數據'
-          : '暫無其他費用數據';
-    }
-
-    return '查詢繳費記錄';
-  }
-
-  ///10, 處理查詢
-  void _handleArrearQuery() {
-    if (_selectedBuilding != null && _selectedFloor != null) {
-      setState(() {
-        _showArrearResults = true;
-      });
-    }
-  }
-
-  ///11, 構建查詢結果容器
+  ///10, 構建查詢結果容器
   Widget _buildArrearResultsContainer(ArrearProvider provider) {
-    // 若當前選擇沒有數據，直接不顯示結果容器
-    if (!provider.hasDataForCurrentSelection) {
-      return const SizedBox.shrink();
-    }
     if (provider.isLoading) {
       return Container(
         padding: const EdgeInsets.all(0),
@@ -664,43 +540,17 @@ class MainScreenWidgetState extends State<MainScreenWidget> {
     }
 
     return Container(
-      padding: const EdgeInsets.all(0),
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.primary.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(12),
+        color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(8),
       ),
-      child: Center(
-        child: Column(
-          children: [
-            Icon(
-                provider.selectedFeeType == FeeType.management
-                    ? Icons.receipt_long
-                    : Icons.account_balance_wallet,
-                color: Colors.grey,
-                size: 60),
-            const SizedBox(height: 16),
-            Text(
-              provider.selectedFeeType == FeeType.management
-                  ? '暫無管理費用數據'
-                  : '無其他費用記錄',
-              style: const TextStyle(
-                fontSize: 18,
-                color: Colors.grey,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              provider.selectedFeeType == FeeType.management
-                  ? '請稍後再試或聯繫管理員'
-                  : '該單位暫無其他分攤費用',
-              style: const TextStyle(
-                fontSize: 14,
-                color: Colors.grey,
-              ),
-            ),
-          ],
-        ),
+      child: Text(
+        provider.selectedFeeType == FeeType.management
+            ? '暫無管理費用數據'
+            : '暫無其他費用數據',
+        textAlign: TextAlign.center,
       ),
     );
   }
@@ -1089,13 +939,7 @@ class MainScreenWidgetState extends State<MainScreenWidget> {
         : provider.hasManagementFeeData;
 
     return ElevatedButton(
-      onPressed: () {
-        provider.setFeeType(feeType);
-        // 重置查询结果
-        setState(() {
-          _showArrearResults = false;
-        });
-      },
+      onPressed: () => provider.setFeeType(feeType),
       style: ElevatedButton.styleFrom(
         backgroundColor: isSelected
             ? Theme.of(context).primaryColor
